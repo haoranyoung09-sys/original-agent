@@ -23,6 +23,10 @@ fn active() -> &'static Mutex<Option<Archive>> {
     ACTIVE.get_or_init(|| Mutex::new(None))
 }
 
+fn lock_active() -> std::sync::MutexGuard<'static, Option<Archive>> {
+    active().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn base() -> Result<PathBuf> {
     Ok(crate::config::Config::config_dir()?.join("sessions"))
 }
@@ -42,37 +46,17 @@ fn private_write(path: &Path, text: &str, append: bool) -> Result<()> {
     let mut file = options.open(path)?;
     file.write_all(text.as_bytes())?;
     file.flush()?;
+    drop(file);
+    let _ = crate::security::restrict_path_owner_only(path, false);
     Ok(())
 }
 
 fn redact(text: &str, secrets: &[String]) -> String {
-    let mut result = text.to_string();
-    for secret in secrets {
-        if !secret.is_empty() {
-            result = result.replace(secret, "[REDACTED]");
-        }
-    }
-    result
-        .lines()
-        .map(|line| {
-            if line.to_ascii_lowercase().contains("authorization:")
-                || line.to_ascii_lowercase().contains("bearer ")
-            {
-                "[REDACTED authentication line]"
-            } else {
-                line
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    crate::security::redact_secrets(text, secrets)
 }
 
 fn cell_width(c: char) -> usize {
-    if c.is_ascii() || c == '·' || c == '…' {
-        1
-    } else {
-        2
-    }
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
 }
 
 fn compact_topic(text: &str) -> String {
@@ -382,7 +366,7 @@ pub fn load_conversation(cwd: &Path, id: Option<&str>) -> Result<RestoredConvers
             messages,
         });
     }
-    let active_dir = active().lock().unwrap().as_ref().map(|a| a.dir.clone());
+    let active_dir = lock_active().as_ref().map(|a| a.dir.clone());
     let entries = list_entries(cwd)?;
     for entry in entries {
         let Ok(dir) = checked_id(&entry.id) else {
@@ -405,22 +389,36 @@ pub fn load_conversation(cwd: &Path, id: Option<&str>) -> Result<RestoredConvers
     bail!("当前项目没有可恢复的历史会话")
 }
 
+pub fn is_recording() -> bool {
+    lock_active().is_some()
+}
+
+pub fn register_secret(secret: &str) {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut guard = lock_active();
+    if let Some(archive) = guard.as_mut() {
+        if !archive.secrets.iter().any(|s| s == trimmed) {
+            archive.secrets.push(trimmed.to_string());
+        }
+    }
+}
+
 pub fn start(root: &Path, model: &str, disabled: bool) -> Result<()> {
     if disabled {
         return Ok(());
     }
+    let sessions_root = base()?;
+    crate::security::ensure_private_dir(&sessions_root)?;
     let id = format!(
         "{}-{}",
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
         std::process::id()
     );
-    let dir = base()?.join(&id);
-    fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    }
+    let dir = sessions_root.join(&id);
+    crate::security::ensure_private_dir(&dir)?;
     private_write(
         &dir.join("metadata.json"),
         &json!({
@@ -432,33 +430,38 @@ pub fn start(root: &Path, model: &str, disabled: bool) -> Result<()> {
         .to_string(),
         false,
     )?;
-    *active().lock().unwrap() = Some(Archive {
+    let mut secrets = crate::security::all_env_api_keys();
+    if let Ok(cfg) = crate::config::Config::load() {
+        if let Some(key) = cfg.api_key {
+            if !key.trim().is_empty() {
+                secrets.push(key);
+            }
+        }
+    }
+    secrets.sort();
+    secrets.dedup();
+    *lock_active() = Some(Archive {
         dir,
-        secrets: Vec::new(),
+        secrets,
         topic: None,
     });
     Ok(())
 }
 
 pub fn record(kind: &str, data: Value) {
-    let mut guard = active().lock().unwrap();
+    let mut guard = lock_active();
     let Some(archive) = guard.as_mut() else {
         return;
     };
-    if let Ok(cfg) = crate::config::Config::load() {
-        if let Some(key) = cfg.api_key {
-            archive.secrets.push(key);
-        }
-        if let Some(key) = crate::config::Config::resolve_api_key_from_env() {
-            archive.secrets.push(key);
-        }
-    }
-    archive.secrets.sort();
-    archive.secrets.dedup();
+    let mut all_secrets = archive.secrets.clone();
+    all_secrets.extend(crate::security::all_env_api_keys());
+    all_secrets.sort();
+    all_secrets.dedup();
     if kind == "user" {
+        archive.secrets = all_secrets.clone();
         maybe_set_topic(archive, &data);
     }
-    let payload = redact(&data.to_string(), &archive.secrets);
+    let payload = redact(&data.to_string(), &all_secrets);
     let event = json!({
         "kind": kind,
         "time_unix": SystemTime::now()
@@ -476,16 +479,78 @@ pub fn record(kind: &str, data: Value) {
     }
 }
 
-fn checked_id(id: &str) -> Result<PathBuf> {
+fn checked_id_in(root: &Path, id: &str) -> Result<PathBuf> {
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_digit() || c == b'-') {
         bail!("Invalid session ID");
     }
-    let root = base()?.canonicalize()?;
-    let dir = root.join(id).canonicalize()?;
-    if !dir.starts_with(&root) {
+    let root_canon = root.canonicalize()?;
+    let dir = root_canon.join(id).canonicalize()?;
+    if !dir.starts_with(&root_canon) || dir == root_canon {
         bail!("Session path escapes archive directory");
     }
     Ok(dir)
+}
+
+fn checked_id(id: &str) -> Result<PathBuf> {
+    checked_id_in(&base()?, id)
+}
+
+fn delete_session_in(root: &Path, id: &str) -> Result<()> {
+    let dir = checked_id_in(root, id.trim())?;
+    fs::remove_dir_all(&dir)?;
+    let mut guard = lock_active();
+    if guard
+        .as_ref()
+        .is_some_and(|a| fs::canonicalize(&a.dir).ok().as_deref() == Some(dir.as_path()))
+    {
+        *guard = None;
+    }
+    Ok(())
+}
+
+fn clear_project_sessions_in(root: &Path, cwd: &Path) -> Result<usize> {
+    if !root.exists() {
+        return Ok(0);
+    }
+    let target_cwd = normalize_cwd(&cwd.to_string_lossy());
+    let mut removed = 0usize;
+    let mut removed_dirs = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let dir = entry?.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(dir.join("metadata.json")) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(entry_cwd) = value["cwd"].as_str() else {
+            continue;
+        };
+        if normalize_cwd(entry_cwd) != target_cwd {
+            continue;
+        }
+        let canon = fs::canonicalize(&dir).ok();
+        if fs::remove_dir_all(&dir).is_ok() {
+            removed += 1;
+            if let Some(c) = canon {
+                removed_dirs.push(c);
+            }
+        }
+    }
+    let mut guard = lock_active();
+    if let Some(active_dir) = guard.as_ref().map(|a| a.dir.clone()) {
+        if !active_dir.exists()
+            || fs::canonicalize(&active_dir)
+                .ok()
+                .is_some_and(|c| removed_dirs.contains(&c))
+        {
+            *guard = None;
+        }
+    }
+    Ok(removed)
 }
 
 fn markdown(dir: &Path) -> Result<String> {
@@ -524,6 +589,19 @@ pub fn command(line: &str, cwd: &Path) -> Option<Result<String>> {
     if line == "/history" {
         return Some(list_sessions(cwd, false));
     }
+    if line == "/history clear" {
+        return Some((|| {
+            let removed = clear_project_sessions_in(&base()?, cwd)?;
+            Ok(format!("已清除当前项目的 {removed} 条本地会话归档。"))
+        })());
+    }
+    if let Some(id) = line.strip_prefix("/history delete ") {
+        let id = id.trim();
+        return Some((|| {
+            delete_session_in(&base()?, id)?;
+            Ok(format!("已删除归档 {id}。"))
+        })());
+    }
     if let Some(id) = line
         .strip_prefix("/session show ")
         .or_else(|| line.strip_prefix("/history "))
@@ -532,7 +610,7 @@ pub fn command(line: &str, cwd: &Path) -> Option<Result<String>> {
     }
     if line == "/export" {
         return Some((|| {
-            let guard = active().lock().unwrap();
+            let guard = lock_active();
             let archive = guard
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Recording is disabled"))?;
@@ -581,10 +659,10 @@ mod tests {
 
     #[test]
     fn removes_known_keys_and_auth_lines() {
-        assert_eq!(
-            redact("key abc\nAuthorization: Bearer x", &["abc".into()]),
-            "key [REDACTED]\n[REDACTED authentication line]"
-        );
+        let out = redact("key abc\nAuthorization: Bearer x", &["abc".into()]);
+        assert!(!out.contains("abc"), "{out}");
+        assert!(!out.contains("Bearer x"), "{out}");
+        assert_eq!(out, "key [REDACTED]\nAuthorization: Bearer [REDACTED]");
     }
 
     #[test]
@@ -685,5 +763,53 @@ mod tests {
         fs::remove_file(dir.join("events.jsonl")).unwrap();
         fs::remove_file(dir.join("metadata.json")).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn redact_preserves_single_line_json_turn_for_resume() {
+        let turn = json!([
+            {"role": "user", "content": "Explain Authorization: Bearer topsecret999"},
+            {"role": "assistant", "content": "Never expose Bearer tokens."}
+        ]);
+        let redacted = redact(&turn.to_string(), &[]);
+        assert!(
+            !redacted.contains("topsecret999"),
+            "secret must be redacted: {redacted}"
+        );
+        let parsed: Value = serde_json::from_str(&redacted)
+            .expect("redacted turn must remain valid JSON for /resume");
+        assert_eq!(parsed.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn delete_and_clear_sessions_manage_user_privacy() {
+        let root = temp_dir("privacy-ops");
+        let s1 = root.join("100-1");
+        let s2 = root.join("200-1");
+        fs::create_dir_all(&s1).unwrap();
+        fs::create_dir_all(&s2).unwrap();
+        let proj_a = Path::new("/proj/a");
+        let proj_b = Path::new("/proj/b");
+        private_write(
+            &s1.join("metadata.json"),
+            &json!({"id":"100-1","cwd":proj_a,"model":"m"}).to_string(),
+            false,
+        )
+        .unwrap();
+        private_write(
+            &s2.join("metadata.json"),
+            &json!({"id":"200-1","cwd":proj_b,"model":"m"}).to_string(),
+            false,
+        )
+        .unwrap();
+
+        let removed = clear_project_sessions_in(&root, proj_a).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!s1.exists());
+        assert!(s2.exists());
+
+        delete_session_in(&root, "200-1").unwrap();
+        assert!(!s2.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

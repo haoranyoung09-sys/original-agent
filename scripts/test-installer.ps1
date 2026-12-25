@@ -1,4 +1,4 @@
-# Offline installer tests for scripts/install.ps1 (Windows PowerShell 5.1+).
+﻿# Offline installer tests for scripts/install.ps1 (Windows PowerShell 5.1+).
 # Uses local fixtures — never hits GitHub, never writes the real user PATH.
 $ErrorActionPreference = 'Stop'
 $Installer = Join-Path $PSScriptRoot 'install.ps1'
@@ -30,6 +30,10 @@ Assert-ThrowsLike -Label 'empty checksum rejected without null-method error' -Pa
 
 Assert-ThrowsLike -Label 'invalid version rejected' -Pattern '*Version must be*' -Block {
     & $Installer -Version '../invalid' -NoPathUpdate
+}
+
+Assert-ThrowsLike -Label 'insecure HTTP remote BaseUrl rejected' -Pattern '*must use HTTPS*' -Block {
+    & $Installer -BaseUrl 'http://example.com/releases' -NoPathUpdate
 }
 
 function Invoke-WebRequest { throw 'Simulated connection closed' }

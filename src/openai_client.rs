@@ -18,12 +18,25 @@ pub struct OpenAiUsage {
     pub cache_creation_tokens: Option<i32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAiClient {
     http: reqwest::Client,
     api_key: String,
     base_url: String,
 }
+
+impl std::fmt::Debug for OpenAiClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiClient")
+            .field("api_key", &"[REDACTED]")
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+const MAX_TOOL_CALL_INDEX: usize = 128;
+const MAX_JSON_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 impl OpenAiClient {
     pub fn new(api_key: String, base_url: &str) -> Result<Self> {
@@ -140,10 +153,14 @@ fn request_messages(
         total = total.saturating_sub(estimate_tokens(&deduped[drop_until]));
         drop_until += 1;
         // Never leave orphaned `tool` messages without their preceding `assistant` tool_calls.
-        while drop_until < min_keep_idx && deduped[drop_until].role == "tool" {
+        while drop_until < deduped.len() && deduped[drop_until].role == "tool" {
             total = total.saturating_sub(estimate_tokens(&deduped[drop_until]));
             drop_until += 1;
         }
+    }
+    // Defensive post-condition: ensure kept suffix never starts with an orphaned `tool` message.
+    while drop_until < deduped.len() && deduped[drop_until].role == "tool" {
+        drop_until += 1;
     }
 
     if drop_until <= start {
@@ -231,7 +248,12 @@ async fn send_with_retry(client: &OpenAiClient, body: &Value) -> Result<reqwest:
                     tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
                     continue;
                 }
-                bail!("API {status}: {text}");
+                let snippet: String = text.chars().take(2000).collect();
+                let safe = crate::security::redact_secrets(
+                    &snippet,
+                    std::slice::from_ref(&client.api_key),
+                );
+                bail!("API {status}: {safe}");
             }
             Err(err) => {
                 if attempt < MAX_RETRIES
@@ -259,7 +281,7 @@ struct StreamToolCall {
 struct StreamAccumulator {
     content: String,
     reasoning: String,
-    tool_calls: Vec<StreamToolCall>,
+    tool_calls: std::collections::BTreeMap<usize, StreamToolCall>,
     usage: OpenAiUsage,
     finish_reason: Option<String>,
     thought_started: bool,
@@ -307,12 +329,16 @@ impl StreamAccumulator {
         }
         if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
             for tc in tcs {
-                let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if self.tool_calls.len() <= idx {
-                    self.tool_calls
-                        .resize_with(idx + 1, StreamToolCall::default);
+                let Some(idx_u64) = tc.get("index").and_then(Value::as_u64).or(Some(0)) else {
+                    continue;
+                };
+                let Ok(idx) = usize::try_from(idx_u64) else {
+                    continue;
+                };
+                if idx >= MAX_TOOL_CALL_INDEX {
+                    continue;
                 }
-                let entry = &mut self.tool_calls[idx];
+                let entry = self.tool_calls.entry(idx).or_default();
                 if let Some(id) = tc.get("id").and_then(Value::as_str) {
                     entry.id.push_str(id);
                 }
@@ -344,9 +370,9 @@ impl StreamAccumulator {
             Some(Value::Array(
                 self.tool_calls
                     .into_iter()
-                    .map(|tc| {
+                    .map(|(idx, tc)| {
                         json!({
-                            "id": if tc.id.is_empty() { "call".to_string() } else { tc.id },
+                            "id": if tc.id.is_empty() { format!("call_{idx}") } else { tc.id },
                             "type": "function",
                             "function": {
                                 "name": tc.name,
@@ -372,7 +398,17 @@ async fn consume_response(
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
 
     if is_json {
-        let text = resp.text().await.context("读取响应失败")?;
+        let mut raw = Vec::new();
+        while let Some(chunk) = resp.chunk().await.context("读取响应失败")? {
+            if raw.len().saturating_add(chunk.len()) > MAX_JSON_RESPONSE_BYTES {
+                bail!(
+                    "响应超过大小限制 ({} MiB)",
+                    MAX_JSON_RESPONSE_BYTES / (1024 * 1024)
+                );
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8(raw).context("响应不是有效 UTF-8")?;
         let v: Value = serde_json::from_str(&text).context("解析 JSON 失败")?;
         let usage = extract_usage(&v);
         let choice = v
@@ -416,6 +452,9 @@ async fn consume_response(
     let mut acc = StreamAccumulator::default();
     let mut line_buf = Vec::<u8>::new();
     while let Some(chunk) = resp.chunk().await.context("读取流式响应失败")? {
+        if line_buf.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BYTES {
+            bail!("SSE 流式行超过大小限制");
+        }
         line_buf.extend_from_slice(&chunk);
         while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
@@ -560,7 +599,11 @@ pub async fn take_turn(
                 args_raw.to_string()
             };
             if crate::tool_display::tools_enabled() {
-                println!("  → tool {fname}({short})");
+                println!(
+                    "  → tool {}({})",
+                    crate::security::sanitize_terminal_text(&fname),
+                    crate::security::sanitize_terminal_text(&short)
+                );
             }
             let result = match parse_tool_arguments(&fname, args_raw) {
                 Ok(args) => dispatch(&fname, &args, cwd),
@@ -568,7 +611,10 @@ pub async fn take_turn(
             };
             let preview: String = result.chars().take(120).collect();
             if crate::tool_display::tools_enabled() {
-                println!("  tool result: {}", preview.replace('\n', " "));
+                println!(
+                    "  tool result: {}",
+                    crate::security::sanitize_terminal_text(&preview.replace('\n', " "))
+                );
             }
             history.push(ChatMessage {
                 role: "tool".into(),
@@ -762,5 +808,108 @@ mod tests {
         let wire = request_messages(&history, 200_000);
         assert_eq!(wire.len(), 3);
         assert!(!wire.iter().any(|m| m.role == "assistant"));
+    }
+
+    #[test]
+    fn openai_client_debug_redacts_api_key() {
+        let client =
+            OpenAiClient::new("sk-super-secret-token".into(), "https://api.openai.com/v1").unwrap();
+        let dbg = format!("{client:?}");
+        assert!(
+            !dbg.contains("sk-super-secret-token"),
+            "OpenAiClient Debug leaked key: {dbg}"
+        );
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn sse_accumulator_rejects_huge_index_and_avoids_phantom_or_duplicate_ids() {
+        let mut acc = StreamAccumulator::default();
+        // Hostile huge index must be safely ignored rather than OOM-resizing a Vec.
+        acc.apply_sse_data(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":999999999,"id":"bad","function":{"name":"bash","arguments":"{}"}}]}}]}"#,
+            false,
+        );
+        // Non-contiguous indices without explicit ids must not spawn empty phantom entries or duplicate ids.
+        acc.apply_sse_data(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":2,"function":{"name":"read","arguments":"{\"path\":\"a\"}"}},{"index":4,"function":{"name":"read","arguments":"{\"path\":\"b\"}"}}]}}]}"#,
+            false,
+        );
+        let (_, _, tool_calls, _) = acc.finish();
+        let arr = tool_calls.unwrap();
+        let list = arr.as_array().unwrap();
+        assert_eq!(
+            list.len(),
+            2,
+            "must not include phantom empty entries: {list:?}"
+        );
+        assert_ne!(
+            list[0]["id"], list[1]["id"],
+            "fallback tool call ids must be unique: {list:?}"
+        );
+    }
+
+    #[test]
+    fn context_compaction_never_leaves_orphaned_tool_at_tail() {
+        let big = "x".repeat(600);
+        let history = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some(json!("sys")),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(json!(&big)),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: None,
+                tool_calls: Some(json!([{"id": "1"}, {"id": "2"}, {"id": "3"}])),
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(json!(&big)),
+                tool_calls: None,
+                tool_call_id: Some("1".into()),
+                name: Some("read".into()),
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(json!(&big)),
+                tool_calls: None,
+                tool_call_id: Some("2".into()),
+                name: Some("read".into()),
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(json!(&big)),
+                tool_calls: None,
+                tool_call_id: Some("3".into()),
+                name: Some("read".into()),
+            },
+        ];
+        let wire = request_messages(&history, 100);
+        // Never allow an orphaned `tool` message immediately after a `system` message.
+        let mut saw_assistant_with_tools = false;
+        for m in &wire {
+            if m.role == "assistant" && m.tool_calls.is_some() {
+                saw_assistant_with_tools = true;
+            } else if m.role == "tool" {
+                assert!(
+                    saw_assistant_with_tools,
+                    "orphaned tool message leaked into wire history: {wire:?}"
+                );
+            } else if m.role == "user" || m.role == "system" {
+                saw_assistant_with_tools = false;
+            }
+        }
     }
 }

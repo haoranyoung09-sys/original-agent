@@ -10,6 +10,7 @@ mod local_model;
 mod model_catalog;
 mod openai_client;
 mod provider;
+mod security;
 mod session;
 mod shell;
 mod subscription;
@@ -82,9 +83,12 @@ struct Cli {
     /// Automatically run detected project verification after file-tool edits.
     #[arg(long)]
     auto_verify: bool,
-    /// Do not write local session archives.
+    /// Do not write local session archives or command history.
     #[arg(long)]
     no_record: bool,
+    /// Allow file tools to read/edit sensitive files (.env, private keys, credential files).
+    #[arg(long)]
+    allow_sensitive_files: bool,
     /// Maximum duration of each shell/verification command, in seconds.
     #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=600))]
     command_timeout: u64,
@@ -128,13 +132,21 @@ async fn build_backend(cfg: &Config) -> Result<Backend> {
             cfg.context_window,
         )
         .await?;
-        let client = OpenAiClient::new("local".into(), &guard.base_url)?;
+        let client = OpenAiClient::new(guard.api_key.clone(), &guard.base_url)?;
         return Ok(Backend::OpenAi {
             client,
             _local_server: Some(guard),
         });
     }
     let key = cfg.effective_api_key().context("缺少 API Key")?;
+    anyhow::ensure!(
+        !key.chars().any(char::is_control),
+        "API Key 不能包含控制字符"
+    );
+    anyhow::ensure!(
+        !key.to_ascii_lowercase().starts_with("file://"),
+        "出于安全考虑，API Key 不能使用 file:// 路径"
+    );
     match cfg.api_style {
         ApiStyle::Anthropic => {
             let client = Anthropic::new(Some(key))
@@ -191,7 +203,10 @@ fn print_turn_delta(before_len: usize, messages: &[MessageParam]) {
                                 "✓"
                             };
                             if tool_display::tools_enabled() {
-                                println!("  {mark} tool_result: {preview}");
+                                println!(
+                                    "  {mark} tool_result: {}",
+                                    security::sanitize_terminal_text(&preview)
+                                );
                             }
                         }
                     }
@@ -235,9 +250,7 @@ async fn run_anthropic_turn(
             Ok(())
         }
         Err(err) => {
-            if messages.len() == before + 1 {
-                messages.pop();
-            }
+            messages.truncate(before);
             archive::record("error", serde_json::json!(err.to_string()));
             Err(anyhow::anyhow!("agent turn failed: {err}"))
         }
@@ -270,6 +283,7 @@ async fn run_openai_turn(
     )
     .await;
     if let Err(e) = &response {
+        history.truncate(archive_before);
         archive::record("error", serde_json::json!(e.to_string()));
     }
     let usage = response?;
@@ -401,6 +415,21 @@ impl Drop for BusyGuard {
     }
 }
 
+struct ModalGuard;
+
+impl ModalGuard {
+    fn start() -> Self {
+        ui::emit_host_modal(true);
+        Self
+    }
+}
+
+impl Drop for ModalGuard {
+    fn drop(&mut self) {
+        ui::emit_host_modal(false);
+    }
+}
+
 #[derive(Clone)]
 struct ReplHelper {
     input_frame: bool,
@@ -482,7 +511,9 @@ impl rustyline::validate::Validator for ReplHelper {
 // A dedicated editor keeps menu bindings out of the conversation and its history.
 fn choose(title: &str, options: &[&str]) -> Result<usize> {
     use std::io::{IsTerminal, Write};
+    anyhow::ensure!(!options.is_empty(), "菜单没有可选项");
     anyhow::ensure!(std::io::stdin().is_terminal(), "登录菜单需要交互终端");
+    let _modal = ModalGuard::start();
     let mut menu = rustyline::DefaultEditor::new()?;
     use std::sync::atomic::{AtomicIsize, Ordering};
     struct Step(Arc<AtomicIsize>, isize);
@@ -556,13 +587,23 @@ fn apply_model_pricing_and_context(cfg: &mut Config) {
     }
 }
 
+fn sanitize_pasted_secret(text: &str) -> String {
+    security::sanitize_terminal_text(text)
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\r' && *c != '\n')
+        .collect()
+}
+
 fn read_secret(prompt: &str) -> Result<String> {
     use crossterm::event::{
-        self, Event as CEvent, KeyCode as CKeyCode, KeyEventKind, KeyModifiers as CMods,
+        self, DisableBracketedPaste, EnableBracketedPaste, Event as CEvent, KeyCode as CKeyCode,
+        KeyEventKind, KeyModifiers as CMods,
     };
+    use crossterm::execute;
     use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
     use std::io::{IsTerminal, Write};
 
+    let _modal = ModalGuard::start();
     print!("{prompt}");
     std::io::stdout().flush()?;
     if !std::io::stdin().is_terminal() {
@@ -574,43 +615,59 @@ fn read_secret(prompt: &str) -> Result<String> {
     struct RawGuard;
     impl Drop for RawGuard {
         fn drop(&mut self) {
+            let _ = execute!(std::io::stdout(), DisableBracketedPaste);
             let _ = disable_raw_mode();
         }
     }
     enable_raw_mode()?;
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let _guard = RawGuard;
     let mut buf = String::new();
     loop {
-        if let CEvent::Key(key) = event::read()? {
-            if key.kind == KeyEventKind::Release {
-                continue;
-            }
-            match key.code {
-                CKeyCode::Enter => {
-                    println!("\r");
-                    return Ok(buf);
-                }
-                CKeyCode::Esc => {
-                    println!("\r");
-                    anyhow::bail!("已取消输入");
-                }
-                CKeyCode::Char('c') if key.modifiers.contains(CMods::CONTROL) => {
-                    println!("\r");
-                    anyhow::bail!("已取消输入");
-                }
-                CKeyCode::Backspace => {
-                    if buf.pop().is_some() {
-                        print!("\x08 \x08");
-                        std::io::stdout().flush()?;
-                    }
-                }
-                CKeyCode::Char(c) if !key.modifiers.contains(CMods::CONTROL) => {
-                    buf.push(c);
-                    print!("*");
+        match event::read()? {
+            CEvent::Paste(pasted) => {
+                let clean = sanitize_pasted_secret(&pasted);
+                if !clean.is_empty() {
+                    let count = clean.chars().count();
+                    buf.push_str(&clean);
+                    print!("{}", "*".repeat(count));
                     std::io::stdout().flush()?;
                 }
-                _ => {}
             }
+            CEvent::Key(key) => {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                match key.code {
+                    CKeyCode::Enter => {
+                        println!("\r");
+                        return Ok(buf);
+                    }
+                    CKeyCode::Esc => {
+                        security::secure_zero_string(&mut buf);
+                        println!("\r");
+                        anyhow::bail!("已取消输入");
+                    }
+                    CKeyCode::Char('c') if key.modifiers.contains(CMods::CONTROL) => {
+                        security::secure_zero_string(&mut buf);
+                        println!("\r");
+                        anyhow::bail!("已取消输入");
+                    }
+                    CKeyCode::Backspace => {
+                        if buf.pop().is_some() {
+                            print!("\x08 \x08");
+                            std::io::stdout().flush()?;
+                        }
+                    }
+                    CKeyCode::Char(c) if !key.modifiers.contains(CMods::CONTROL) => {
+                        buf.push(c);
+                        print!("*");
+                        std::io::stdout().flush()?;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -645,13 +702,17 @@ async fn do_login(
     if cfg.base_url != next.base_url {
         next.api_key = None;
     }
-    let key = read_secret("API Key (留空保留原密钥): ")?;
+    let mut key = read_secret("API Key (留空保留原密钥): ")?;
     if !key.trim().is_empty() {
         next.api_key = Some(key.trim().into());
     }
+    security::secure_zero_string(&mut key);
     *backend = None;
     let client = build_backend(&next).await?;
     next.save()?;
+    if let Some(ref k) = next.api_key {
+        archive::register_secret(k);
+    }
     *cfg = next;
     *backend = Some(client);
     {
@@ -817,7 +878,11 @@ fn run_verification(command: &str, cwd: &PathBuf) -> (i32, String, String) {
             "exit_code": code, "stdout": out, "stderr": err
         }),
     );
-    eprintln!("{out}\n{err}");
+    eprintln!(
+        "{}\n{}",
+        security::sanitize_terminal_text(&out),
+        security::sanitize_terminal_text(&err)
+    );
     let status = if code == 0 { "passed" } else { "failed" };
     eprintln!(
         "Verification: {status} (exit {code}, {:.2}s)",
@@ -829,7 +894,10 @@ fn run_verification(command: &str, cwd: &PathBuf) -> (i32, String, String) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    security::harden_process();
+    ui::init_host_ipc();
     let cli = Cli::parse();
+    security::set_allow_sensitive_files(cli.allow_sensitive_files);
     use std::io::IsTerminal;
     if !cli.classic
         && std::env::var_os("ORIGINAL_AGENT_HOST").is_none()
@@ -886,11 +954,14 @@ async fn main() -> Result<()> {
 
     let mut cfg = Config::load()?;
     archive::start(&cwd, &cfg.model, cli.no_record)?;
+    // Apply ANTHROPIC_BASE_URL / OPENAI_BASE_URL only to runtime config, never silently
+    // mutating `cfg.base_url` that gets written back to config.json by /settings or /theme.
+    let mut runtime_cfg = cfg.clone();
     if let Ok(v) = std::env::var("ANTHROPIC_BASE_URL").or_else(|_| std::env::var("OPENAI_BASE_URL"))
     {
         let v = v.trim().to_string();
         if !v.is_empty() {
-            cfg.base_url = v;
+            runtime_cfg.base_url = v;
         }
     }
     let max_tokens = cli.max_tokens.unwrap_or(cfg.max_tokens);
@@ -900,12 +971,12 @@ async fn main() -> Result<()> {
         "Token limits must be positive"
     );
 
-    let initially_logged_in = cfg.is_local_ready()
-        || (cfg.effective_api_key().is_some()
-            && !cfg.model.trim().is_empty()
-            && !cfg.base_url.trim().is_empty());
+    let initially_logged_in = runtime_cfg.is_local_ready()
+        || (runtime_cfg.effective_api_key().is_some()
+            && !runtime_cfg.model.trim().is_empty()
+            && !runtime_cfg.base_url.trim().is_empty());
     let session: SharedSession = Arc::new(Mutex::new(SessionState::from_config(
-        &cfg,
+        &runtime_cfg,
         initially_logged_in,
     )));
 
@@ -929,14 +1000,14 @@ async fn main() -> Result<()> {
     let mut openai_messages: Vec<ChatMessage> = Vec::new();
 
     let mut backend: Option<Backend> = if initially_logged_in {
-        match build_backend(&cfg).await {
+        match build_backend(&runtime_cfg).await {
             Ok(b) => {
                 if let Some(url) = b.base_url() {
                     session.lock().unwrap().base_url = url.to_string();
                 }
                 Some(b)
             }
-            Err(e) if oneshot.is_none() && cfg.provider == ProviderId::Local => {
+            Err(e) if oneshot.is_none() && runtime_cfg.provider == ProviderId::Local => {
                 eprintln!("本地模型启动失败: {e:#}\n可输入 /login 重新选择模型或接入方式。");
                 session.lock().unwrap().logged_in = false;
                 None
@@ -1028,9 +1099,13 @@ async fn main() -> Result<()> {
         })),
     );
 
-    if let Ok(hp) = Config::history_path() {
-        let _ = std::fs::create_dir_all(hp.parent().unwrap_or(hp.as_path()));
-        let _ = rl.load_history(&hp);
+    if !cli.no_record {
+        if let Ok(hp) = Config::history_path() {
+            if let Some(parent) = hp.parent() {
+                let _ = security::ensure_private_dir(parent);
+            }
+            let _ = rl.load_history(&hp);
+        }
     }
 
     loop {
@@ -1044,7 +1119,9 @@ async fn main() -> Result<()> {
                 if line.is_empty() {
                     continue;
                 }
-                let _ = rl.add_history_entry(line.as_str());
+                if !cli.no_record && !security::contains_potential_secret(&line) {
+                    let _ = rl.add_history_entry(line.as_str());
+                }
 
                 if let Some(result) = archive::command(&line, &cwd) {
                     match result {
@@ -1313,6 +1390,47 @@ async fn main() -> Result<()> {
                         ui::print_status_full(&s, &cfg, &cwd);
                         continue;
                     }
+                    commands::SlashAction::Privacy => {
+                        let stored_mode = if cfg!(windows) {
+                            "Windows DPAPI 用户绑定加密 + 所有者 Protected DACL"
+                        } else {
+                            "Unix 0600 凭据文件 + 0700 目录权限 + 禁用核心转储 (PR_SET_DUMPABLE=0)"
+                        };
+                        let session_count =
+                            archive::list_entries(&cwd).map(|v| v.len()).unwrap_or(0);
+                        println!("── 安全与隐私状态 ──");
+                        println!("凭据保护      : {stored_mode}");
+                        println!(
+                            "敏感文件拦截  : {}",
+                            if security::allow_sensitive_files() {
+                                "已放行（--allow-sensitive-files）"
+                            } else {
+                                "已开启（默认拦截 .env / 私钥 / 凭据文件）"
+                            }
+                        );
+                        println!(
+                            "本地会话归档  : {}（当前项目共 {} 条，自动原地脱敏密钥/Token/PEM）",
+                            if archive::is_recording() {
+                                "开启"
+                            } else {
+                                "关闭（--no-record 无痕模式）"
+                            },
+                            session_count
+                        );
+                        println!(
+                            "命令行历史    : {}",
+                            if cli.no_record {
+                                "无痕模式（不写入 ~/.original-agent/history）"
+                            } else {
+                                "开启（自动过滤疑似密钥行并限制文件权限）"
+                            }
+                        );
+                        println!("子进程隔离    : 已开启（bash / verify / office / llama-server 剥离全部 API Key 环境变量）");
+                        println!("HTTP 重定向   : 已禁用（防止凭据随 30x 跳转泄露或 SSRF）");
+                        println!("终端 IPC 鉴权 : 已开启（每会话随机令牌校验 OSC 7700，拦截 OSC 52 剪贴板序列）");
+                        println!("清理命令      : /history delete <ID> · /history clear · 启动时 --no-record");
+                        continue;
+                    }
                     commands::SlashAction::Login => {
                         enum LoginChoice {
                             Api,
@@ -1565,8 +1683,15 @@ async fn main() -> Result<()> {
         }
     }
 
-    if let Ok(hp) = Config::history_path() {
-        let _ = rl.save_history(&hp);
+    if !cli.no_record {
+        if let Ok(hp) = Config::history_path() {
+            if let Some(parent) = hp.parent() {
+                let _ = security::ensure_private_dir(parent);
+            }
+            if rl.save_history(&hp).is_ok() {
+                let _ = security::restrict_path_owner_only(&hp, false);
+            }
+        }
     }
 
     Ok(())
@@ -1650,6 +1775,33 @@ mod wire_tests {
         assert_eq!(EffortLevel::Low.cycle(), EffortLevel::Medium);
         assert_eq!(EffortLevel::Medium.cycle(), EffortLevel::High);
         assert_eq!(EffortLevel::High.cycle(), EffortLevel::Max);
+    }
+
+    #[test]
+    fn anthropic_client_debug_redacts_api_key() {
+        let client = claudius::Anthropic::new(Some("sk-ant-leak-check-12345".into())).unwrap();
+        let dbg = format!("{client:?}");
+        assert!(
+            !dbg.contains("sk-ant-leak-check-12345"),
+            "Anthropic Debug leaked key: {dbg}"
+        );
+    }
+
+    #[test]
+    fn sanitize_pasted_secret_strips_newlines_and_control_chars() {
+        assert_eq!(
+            super::sanitize_pasted_secret("sk-ant-123\r\n\x1b[201~"),
+            "sk-ant-123"
+        );
+    }
+
+    #[test]
+    fn cli_supports_allow_sensitive_files_opt_in() {
+        use clap::Parser;
+        let def = super::Cli::try_parse_from(["original"]).unwrap();
+        assert!(!def.allow_sensitive_files);
+        let opt = super::Cli::try_parse_from(["original", "--allow-sensitive-files"]).unwrap();
+        assert!(opt.allow_sensitive_files);
     }
 }
 

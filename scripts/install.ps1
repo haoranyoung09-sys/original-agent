@@ -1,4 +1,4 @@
-# Install prebuilt `original` from GitHub Releases (no Rust required).
+﻿# Install prebuilt `original` from GitHub Releases (no Rust required).
 # Do NOT put #Requires here: interactive / stdin / some irm|iex paths treat it as a
 # top-level command and fail with "在创建管道时出错" (pipeline creation error), then
 # dump the rest of the file into the prompt (>> after incomplete param().
@@ -101,6 +101,10 @@ function Get-ReleaseFile {
         return
     }
 
+    if ($Url -notmatch '^https://') {
+        throw "Remote release URL must use HTTPS: $Url"
+    }
+
     try {
         Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $OutFile -TimeoutSec 30
         return
@@ -127,7 +131,13 @@ function Get-ReleaseFile {
 $Temp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $Temp | Out-Null
 try {
+    if (-not (Test-LocalReleaseDir $BaseUrl) -and $BaseUrl -notmatch '^https://') {
+        throw "Remote BaseUrl must use HTTPS: $BaseUrl"
+    }
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 12288
+    } catch { }
 
     $AssetPath = Join-Path $Temp $Asset
     $ChecksumPath = Join-Path $Temp 'checksum'

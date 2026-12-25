@@ -26,7 +26,15 @@ fn approve(command: &str, cwd: &PathBuf) -> bool {
     if !can_prompt() {
         return false;
     }
-    let _guard = APPROVAL.lock().unwrap();
+    let _guard = APPROVAL.lock().unwrap_or_else(|e| e.into_inner());
+    struct ApprovalModal;
+    impl Drop for ApprovalModal {
+        fn drop(&mut self) {
+            crate::ui::emit_host_modal(false);
+        }
+    }
+    crate::ui::emit_host_modal(true);
+    let _modal = ApprovalModal;
     eprintln!(
         "执行目录 {:?}\n命令 {:?}\n允许执行？[y=仅本次 / a=本会话总是允许 / N=拒绝]",
         cwd, command
@@ -39,11 +47,7 @@ fn approve(command: &str, cwd: &PathBuf) -> bool {
         "y" | "yes" => true,
         "a" | "always" => {
             set_shell_enabled(true);
-            if std::env::var_os("ORIGINAL_AGENT_HOST").is_some() {
-                use std::io::Write;
-                print!("\x1b]7700;shell=1\x07");
-                let _ = std::io::stdout().flush();
-            }
+            crate::ui::emit_host_osc("shell=1");
             true
         }
         _ => false,
@@ -84,7 +88,7 @@ pub fn verify_project(command: &str, cwd: &PathBuf) -> (i32, String, String) {
     execute_shell(command, cwd, 600)
 }
 
-fn run_command(command: &str, cwd: &PathBuf, timeout_secs: u64) -> (i32, String, String) {
+fn run_command(command: &str, cwd: &std::path::Path, timeout_secs: u64) -> (i32, String, String) {
     let timeout = timeout_secs
         .clamp(1, 600)
         .min(TIMEOUT_LIMIT.load(Ordering::Relaxed));
@@ -131,9 +135,9 @@ fn bounded_log_preserves_failure_tail() {
     assert_eq!(capture_output("中文".as_bytes()), "中文");
 }
 
-fn execute_inner(command: &str, cwd: &PathBuf, timeout_secs: u64) -> (i32, String, String) {
-    use std::io::Read;
+pub(crate) fn build_shell_command(command: &str, cwd: &std::path::Path) -> Command {
     use std::process::Stdio;
+    let clean_cwd = crate::security::strip_verbatim_prefix(cwd);
     #[cfg(windows)]
     let mut cmd = {
         let mut c = Command::new("powershell");
@@ -142,16 +146,25 @@ fn execute_inner(command: &str, cwd: &PathBuf, timeout_secs: u64) -> (i32, Strin
     };
     #[cfg(not(windows))]
     let mut cmd = {
+        use std::os::unix::process::CommandExt;
         let mut c = Command::new("sh");
         c.args(["-c", command]);
+        // Put child in its own process group so timeout termination kills the whole tree.
+        c.process_group(0);
         c
     };
-    let mut child = match cmd
-        .current_dir(cwd)
+    crate::security::scrub_subprocess_env(&mut cmd);
+    cmd.current_dir(clean_cwd)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn execute_inner(command: &str, cwd: &std::path::Path, timeout_secs: u64) -> (i32, String, String) {
+    use std::io::Read;
+    let mut cmd = build_shell_command(command, cwd);
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return (1, String::new(), e.to_string()),
     };
@@ -164,7 +177,7 @@ fn execute_inner(command: &str, cwd: &PathBuf, timeout_secs: u64) -> (i32, Strin
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let drain_deadline = std::time::Instant::now() + Duration::from_millis(200);
+                let drain_deadline = std::time::Instant::now() + Duration::from_millis(500);
                 while !(out.is_finished() && err.is_finished())
                     && std::time::Instant::now() < drain_deadline
                 {
@@ -192,6 +205,10 @@ fn execute_inner(command: &str, cwd: &PathBuf, timeout_secs: u64) -> (i32, Strin
                         .args(["/PID", &child.id().to_string(), "/T", "/F"])
                         .output();
                 }
+                #[cfg(unix)]
+                {
+                    let _ = crate::security::kill_process_group(child.id());
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return (
@@ -215,5 +232,46 @@ mod tests {
         let (code, _, err) = execute_shell("echo hi", &cwd, 5);
         assert_eq!(code, 126);
         assert!(err.contains("Shell disabled"));
+    }
+
+    #[test]
+    fn shell_command_scrubs_sensitive_env_vars_and_nulls_stdin() {
+        let cwd = std::env::temp_dir();
+        let mut cmd = build_shell_command("echo ok", &cwd);
+        // Verify sensitive env vars are explicitly scheduled for removal.
+        let removed: Vec<&std::ffi::OsStr> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| if v.is_none() { Some(k) } else { None })
+            .collect();
+        for key in crate::security::SENSITIVE_ENV_VARS {
+            assert!(
+                removed.iter().any(|k| *k == std::ffi::OsStr::new(key)),
+                "missing env_remove for {key}"
+            );
+        }
+        // End-to-end check: inject a fake secret BEFORE scrubbing, then run scrub + execute.
+        cmd.env("ORIGINAL_API_KEY", "SHOULD_BE_SCRUBBED");
+        crate::security::scrub_subprocess_env(&mut cmd);
+        #[cfg(windows)]
+        let mut probe = Command::new("powershell");
+        #[cfg(windows)]
+        probe.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Write-Output ($env:ORIGINAL_API_KEY)",
+        ]);
+        #[cfg(not(windows))]
+        let mut probe = Command::new("sh");
+        #[cfg(not(windows))]
+        probe.args(["-c", "printf '%s' \"$ORIGINAL_API_KEY\""]);
+        probe.env("ORIGINAL_API_KEY", "LEAK_TEST_SECRET");
+        crate::security::scrub_subprocess_env(&mut probe);
+        let out = probe.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("LEAK_TEST_SECRET"),
+            "subprocess inherited secret env var: {stdout}"
+        );
     }
 }

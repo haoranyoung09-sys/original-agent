@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,12 +24,26 @@ pub struct DiscoveredModel {
 pub struct LocalServerGuard {
     child: Child,
     pub base_url: String,
+    pub api_key: String,
 }
 
 impl Drop for LocalServerGuard {
     fn drop(&mut self) {
+        crate::security::secure_zero_string(&mut self.api_key);
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+pub(crate) fn sanitize_alias(alias: &str) -> String {
+    let cleaned: String = alias.trim().chars().filter(|c| !c.is_control()).collect();
+    if cleaned.is_empty() {
+        return "local-model".into();
+    }
+    if cleaned.starts_with('-') {
+        format!("model-{cleaned}")
+    } else {
+        cleaned
     }
 }
 
@@ -146,10 +160,16 @@ fn collect_files_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             collect_files_recursive(&path, depth + 1, out);
-        } else if path.is_file() {
+        } else if ft.is_file() {
             out.push(path);
         }
     }
@@ -178,16 +198,36 @@ fn format_ollama_manifest_rel(rel: &Path) -> Option<String> {
     Some(format!("{model}:{tag}"))
 }
 
+fn is_valid_ollama_digest(digest: &str) -> bool {
+    let Some((alg, hex)) = digest.split_once(':') else {
+        return false;
+    };
+    !alg.is_empty()
+        && alg.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !hex.is_empty()
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn parse_ollama_manifest(manifest_path: &Path, blobs_dir: &Path) -> Option<(PathBuf, u64)> {
     let raw = fs::read_to_string(manifest_path).ok()?;
     let json: Value = serde_json::from_str(&raw).ok()?;
     let layers = json.get("layers")?.as_array()?;
+    let blobs_canon = fs::canonicalize(blobs_dir).ok()?;
     for layer in layers {
         let media = layer.get("mediaType").and_then(Value::as_str)?;
         if media == "application/vnd.ollama.image.model" {
             let digest = layer.get("digest").and_then(Value::as_str)?;
+            if !is_valid_ollama_digest(digest) {
+                continue;
+            }
             let blob_name = digest.replace(':', "-");
             let blob_path = blobs_dir.join(blob_name);
+            let Ok(blob_canon) = fs::canonicalize(&blob_path) else {
+                continue;
+            };
+            if !blob_canon.starts_with(&blobs_canon) {
+                continue;
+            }
             if blob_path.is_file() {
                 let size = layer
                     .get("size")
@@ -272,14 +312,28 @@ pub async fn start_llama_server(
 
     let port = allocate_local_port()?;
     let ctx = context_window.max(2048);
+    let safe_alias = sanitize_alias(alias);
+    let ephemeral_key = crate::security::random_hex_token(32)?;
+    let clean_gguf = crate::security::strip_verbatim_prefix(gguf_path);
 
     let log_path = log_file_path();
     let (stdout_cfg, stderr_cfg) = match &log_path {
         Some(lp) => {
             if let Some(parent) = lp.parent() {
-                let _ = fs::create_dir_all(parent);
+                let _ = crate::security::ensure_private_dir(parent);
             }
-            if let Ok(f1) = File::create(lp) {
+            let open_res = {
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                opts.open(lp)
+            };
+            if let Ok(f1) = open_res {
+                let _ = crate::security::restrict_path_owner_only(lp, false);
                 if let Ok(f2) = f1.try_clone() {
                     (Stdio::from(f1), Stdio::from(f2))
                 } else {
@@ -293,8 +347,9 @@ pub async fn start_llama_server(
     };
 
     let mut cmd = Command::new(&server_bin);
+    crate::security::scrub_subprocess_env(&mut cmd);
     cmd.arg("-m")
-        .arg(gguf_path)
+        .arg(&clean_gguf)
         .args([
             "--host",
             "127.0.0.1",
@@ -304,7 +359,9 @@ pub async fn start_llama_server(
             "-c",
             &ctx.to_string(),
             "--alias",
-            alias,
+            &safe_alias,
+            "--api-key",
+            &ephemeral_key,
         ])
         .stdin(Stdio::null())
         .stdout(stdout_cfg)
@@ -316,12 +373,13 @@ pub async fn start_llama_server(
 
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
     let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()?;
     let health_url = format!("http://127.0.0.1:{port}/health");
     let deadline = Instant::now() + Duration::from_secs(90);
 
-    eprintln!("正在通过 llama-server 加载本地模型 {alias} (port {port})...");
+    eprintln!("正在通过 llama-server 加载本地模型 {safe_alias} (port {port})...");
     loop {
         if let Some(status) = child.try_wait()? {
             let tail = log_path
@@ -330,12 +388,24 @@ pub async fn start_llama_server(
                 .unwrap_or_default();
             bail!("llama-server 提前退出 ({status})\n{tail}");
         }
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
-            if let Ok(resp) = http.get(&health_url).send().await {
+        if tokio::time::timeout(
+            Duration::from_millis(150),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok())
+        {
+            if let Ok(resp) = http
+                .get(&health_url)
+                .header("Authorization", format!("Bearer {ephemeral_key}"))
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
                     return Ok(LocalServerGuard {
                         child,
                         base_url: format!("http://127.0.0.1:{port}/v1"),
+                        api_key: ephemeral_key,
                     });
                 }
             }
@@ -408,5 +478,44 @@ mod tests {
         assert_eq!(models[0].gguf_path, file);
         assert_eq!(models[0].source, "gguf");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_ollama_manifest_digest_path_traversal() {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("orig-ollama-trav-{n}"));
+        let manifest = root
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("library")
+            .join("evil")
+            .join("latest");
+        let blobs = root.join("blobs");
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::create_dir_all(&blobs).unwrap();
+        let outside_file = root.join("outside.gguf");
+        fs::write(&outside_file, b"GGUF").unwrap();
+        fs::write(
+            &manifest,
+            r#"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"../outside.gguf","size":4}]}"#,
+        )
+        .unwrap();
+
+        let models = discover_ollama_models_in(&root);
+        assert!(
+            models.is_empty(),
+            "traversal digest must be rejected, got: {models:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitizes_llama_alias_against_flag_injection() {
+        assert_eq!(sanitize_alias("--evil-flag"), "model---evil-flag");
+        assert_eq!(sanitize_alias("qwen3:8b"), "qwen3:8b");
+        assert_eq!(sanitize_alias("   "), "local-model");
     }
 }

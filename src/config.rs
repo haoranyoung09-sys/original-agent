@@ -10,7 +10,9 @@ use crate::provider::{ApiStyle, ProviderId};
 use crate::session::EffortLevel;
 
 pub const CONFIG_DIR_NAME: &str = ".original-agent";
+#[allow(dead_code)]
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-20250514";
+#[allow(dead_code)]
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_MAX_TOKENS: u32 = 8192;
 pub const DEFAULT_BUDGET_TOKENS: u32 = 200_000;
@@ -66,7 +68,7 @@ pub struct Pricing {
     pub cache_read_per_mtok: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub api_key: Option<String>,
@@ -74,9 +76,9 @@ pub struct Config {
     pub provider: ProviderId,
     #[serde(default)]
     pub api_style: ApiStyle,
-    #[serde(default = "default_model")]
+    #[serde(default)]
     pub model: String,
-    #[serde(default = "default_base_url")]
+    #[serde(default)]
     pub base_url: String,
     #[serde(default)]
     pub effort: EffortLevel,
@@ -94,12 +96,25 @@ pub struct Config {
     pub theme: Theme,
 }
 
-fn default_model() -> String {
-    DEFAULT_MODEL.to_string()
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("provider", &self.provider)
+            .field("api_style", &self.api_style)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("effort", &self.effort)
+            .field("max_tokens", &self.max_tokens)
+            .field("budget_tokens", &self.budget_tokens)
+            .field("context_window", &self.context_window)
+            .field("local_model_path", &self.local_model_path)
+            .field("pricing", &self.pricing)
+            .field("theme", &self.theme)
+            .finish()
+    }
 }
-fn default_base_url() -> String {
-    DEFAULT_BASE_URL.to_string()
-}
+
 fn default_max_tokens() -> u32 {
     DEFAULT_MAX_TOKENS
 }
@@ -159,8 +174,13 @@ impl Config {
         }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("读取配置失败: {}", path.display()))?;
-        let cfg: Config = serde_json::from_str(&raw)
+        let mut cfg: Config = serde_json::from_str(&raw)
             .with_context(|| format!("解析配置失败: {}", path.display()))?;
+        if let Some(stored) = cfg.api_key.as_deref() {
+            if !stored.trim().is_empty() {
+                cfg.api_key = Some(crate::security::unprotect_stored_secret(stored)?);
+            }
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -170,6 +190,19 @@ impl Config {
             self.max_tokens > 0 && self.budget_tokens > 0 && self.context_window > 0,
             "Token limits must be positive"
         );
+        if let Some(key) = self.api_key.as_deref() {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                anyhow::ensure!(
+                    !trimmed.chars().any(char::is_control),
+                    "API key must not contain control characters"
+                );
+                anyhow::ensure!(
+                    !trimmed.to_ascii_lowercase().starts_with("file://"),
+                    "API key must not use file:// URI"
+                );
+            }
+        }
         for price in [
             self.pricing.input_per_mtok,
             self.pricing.output_per_mtok,
@@ -204,32 +237,25 @@ impl Config {
     pub fn save(&self) -> Result<()> {
         let path = Self::config_path()?;
         let dir = Self::config_dir()?;
-        fs::create_dir_all(&dir).with_context(|| format!("创建配置目录失败: {}", dir.display()))?;
+        crate::security::ensure_private_dir(&dir)?;
         self.save_to(&path)
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
         self.validate()?;
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)
-                .with_context(|| format!("创建配置目录失败: {}", dir.display()))?;
+        let mut to_store = self.clone();
+        if let Some(key) = to_store.api_key.as_deref() {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                to_store.api_key = None;
+            } else if !crate::security::is_protected_secret(trimmed) {
+                to_store.api_key = Some(crate::security::protect_secret_for_storage(trimmed)?);
+            }
         }
-        let raw = serde_json::to_string_pretty(self).context("序列化配置失败")?;
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true).mode(0o600);
-            let mut file = opts
-                .open(path)
-                .with_context(|| format!("写入配置失败: {}", path.display()))?;
-            file.write_all(raw.as_bytes())
-                .with_context(|| format!("写入配置失败: {}", path.display()))?;
-        }
-        #[cfg(not(unix))]
-        fs::write(path, raw).with_context(|| format!("写入配置失败: {}", path.display()))?;
-        Ok(())
+        let mut raw = serde_json::to_string_pretty(&to_store).context("序列化配置失败")?;
+        let res = crate::security::atomic_write_private(path, raw.as_bytes());
+        crate::security::secure_zero_string(&mut raw);
+        res
     }
 
     #[allow(dead_code)]
@@ -327,13 +353,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("original-cfg-{n}"));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("config.json");
-        let mut c = Config::default();
-        c.model = "demo-model".into();
-        c.base_url = "https://api.example.com".into();
-        c.api_key = Some("secret-test-key".into());
-        c.pricing.input_per_mtok = Some(1.5);
-        c.pricing.output_per_mtok = Some(2.5);
-        c.effort = EffortLevel::High;
+        let c = Config {
+            model: "demo-model".into(),
+            base_url: "https://api.example.com".into(),
+            api_key: Some("secret-test-key".into()),
+            pricing: Pricing {
+                input_per_mtok: Some(1.5),
+                output_per_mtok: Some(2.5),
+                cache_read_per_mtok: None,
+            },
+            effort: EffortLevel::High,
+            ..Config::default()
+        };
         c.save_to(&path).unwrap();
         let loaded = Config::load_from(&path).unwrap();
         assert_eq!(loaded.model, "demo-model");
@@ -355,12 +386,80 @@ mod tests {
 
     #[test]
     fn effective_api_key_prefers_env() {
-        let mut c = Config::default();
-        c.api_key = Some("from-file".into());
+        let mut c = Config {
+            api_key: Some("from-file".into()),
+            ..Config::default()
+        };
         // Do not assert env override when CI may set keys; just ensure file key works.
         assert_eq!(c.api_key.as_deref(), Some("from-file"));
         assert!(c.has_api_key());
         c.api_key = Some("   ".into());
         assert!(!c.has_api_key());
+    }
+
+    #[test]
+    fn config_debug_redacts_api_key() {
+        let c = Config {
+            api_key: Some("sk-secret-key-999".into()),
+            ..Config::default()
+        };
+        let dbg = format!("{c:?}");
+        assert!(
+            !dbg.contains("sk-secret-key-999"),
+            "Debug leaked key: {dbg}"
+        );
+        assert!(
+            dbg.contains("[REDACTED]"),
+            "expected redacted marker: {dbg}"
+        );
+    }
+
+    #[test]
+    fn validates_api_key_against_header_injection_and_file_uri() {
+        let bad_crlf = Config {
+            api_key: Some("sk-123\r\nX-Evil: 1".into()),
+            ..Config::default()
+        };
+        assert!(bad_crlf.validate().is_err());
+
+        let bad_file = Config {
+            api_key: Some("file:///etc/passwd".into()),
+            ..Config::default()
+        };
+        assert!(bad_file.validate().is_err());
+    }
+
+    #[test]
+    fn saved_config_protects_api_key_on_windows_and_empty_json_matches_default() {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("original-cfg-sec-{n}"));
+        let path = dir.join("config.json");
+        let c = Config {
+            model: "demo-model".into(),
+            base_url: "https://api.example.com".into(),
+            api_key: Some("sk-dpapi-secret-value".into()),
+            ..Config::default()
+        };
+        c.save_to(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(
+                !raw.contains("sk-dpapi-secret-value"),
+                "plaintext api_key written on Windows: {raw}"
+            );
+            assert!(raw.contains("dpapi:"), "expected dpapi prefix: {raw}");
+        }
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.api_key.as_deref(), Some("sk-dpapi-secret-value"));
+
+        let empty: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.model, "");
+        assert_eq!(empty.base_url, "");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

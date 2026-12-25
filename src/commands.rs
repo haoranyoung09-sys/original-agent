@@ -9,6 +9,7 @@ pub enum SlashAction {
     Settings,
     Usage,
     Login,
+    Privacy,
     Thinking {
         state: Option<bool>,
     },
@@ -41,6 +42,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/resume",
     "/status",
     "/usage",
+    "/privacy",
     "/history",
     "/sessions",
     "/export",
@@ -78,6 +80,7 @@ pub fn parse_slash(line: &str) -> SlashAction {
         "/usage" => SlashAction::Usage,
         "/status" => SlashAction::Status,
         "/login" => SlashAction::Login,
+        "/privacy" => SlashAction::Privacy,
         "/thinking" => SlashAction::Thinking {
             state: parse_toggle_arg(rest),
         },
@@ -174,5 +177,10 @@ mod tests {
         assert_eq!(parse_slash("hello"), SlashAction::NotSlash);
         assert_eq!(parse_slash(""), SlashAction::NotSlash);
         assert_eq!(parse_slash("/nope"), SlashAction::Unknown("/nope".into()));
+    }
+
+    #[test]
+    fn parses_privacy_command() {
+        assert_eq!(parse_slash("/privacy"), SlashAction::Privacy);
     }
 }

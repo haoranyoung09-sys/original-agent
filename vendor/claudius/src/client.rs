@@ -240,7 +240,7 @@ where
 }
 
 /// Client for the Anthropic API with performance optimizations.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Anthropic {
     api_key: String,
     client: ReqwestClient,
@@ -255,9 +255,22 @@ pub struct Anthropic {
     default_betas: Vec<String>,
 }
 
+impl std::fmt::Debug for Anthropic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Anthropic")
+            .field("api_key", &"[REDACTED]")
+            .field("base_url", &self.base_url)
+            .field("timeout", &self.timeout)
+            .field("max_retries", &self.max_retries)
+            .field("default_betas", &self.default_betas)
+            .finish()
+    }
+}
+
 impl Anthropic {
     fn build_http_client(timeout: Duration) -> Result<ReqwestClient> {
         ReqwestClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(timeout)
             .read_timeout(timeout)
             .pool_max_idle_per_host(10) // Connection pooling optimization

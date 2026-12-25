@@ -7,15 +7,40 @@ from pathlib import Path
 from zipfile import ZipFile
 
 
+MAX_COMPRESSED_BYTES = 32 * 1024 * 1024
+MAX_EXPANDED_BYTES = 128 * 1024 * 1024
+MAX_ZIP_ENTRIES = 4096
+
+
+def validate_zip_safety(path: Path):
+    if path.stat().st_size > MAX_COMPRESSED_BYTES:
+        raise ValueError("Compressed Office document exceeds 32 MiB")
+    with ZipFile(path) as archive:
+        infos = archive.infolist()
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise ValueError("Office archive exceeds maximum entry count")
+        if sum(item.file_size for item in infos) > MAX_EXPANDED_BYTES:
+            raise ValueError("Expanded document exceeds 128 MiB")
+        # Stream-verify actual decompressed bytes to defend against spoofed ZIP headers.
+        actual_total = 0
+        for item in infos:
+            with archive.open(item) as stream:
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    actual_total += len(chunk)
+                    if actual_total > MAX_EXPANDED_BYTES:
+                        raise ValueError("Actual decompressed document exceeds 128 MiB")
+
+
 def convert(req):
     path = Path(req["path"])
     if req["version"] != 1 or req["operation"] not in ("read", "write") or path.suffix.lower() not in (".docx", ".pptx"):
         raise ValueError("Unsupported Office request")
     writing = req["operation"] == "write"
     if not writing:
-        with ZipFile(path) as archive:
-            if sum(item.file_size for item in archive.infolist()) > 128 * 1024 * 1024:
-                raise ValueError("Expanded document exceeds 128 MiB")
+        validate_zip_safety(path)
     lines = req["content"].splitlines() if writing else []
     if path.suffix.lower() == ".docx":
         from docx import Document

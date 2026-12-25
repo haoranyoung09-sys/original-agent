@@ -9,7 +9,11 @@ fn runs() -> &'static Mutex<HashMap<String, (String, Instant)>> {
     RUNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 fn safe(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(300).collect()
+    crate::security::sanitize_terminal_text(text)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect()
 }
 pub fn start(id: &str, name: &str, args: &serde_json::Value) {
     if !tools_enabled() {
@@ -24,11 +28,11 @@ pub fn start(id: &str, name: &str, args: &serde_json::Value) {
     println!("▶ {title}");
     runs()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(id.into(), (title, Instant::now()));
 }
 pub fn finish(id: &str, success: bool) {
-    if let Some((title, start)) = runs().lock().unwrap().remove(id) {
+    if let Some((title, start)) = runs().lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
         status(&title, success, start.elapsed().as_secs_f64());
     }
 }
@@ -43,7 +47,7 @@ pub fn status(title: &str, success: bool, seconds: f64) {
         safe(title),
         seconds
     );
-    if std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal() {
+    if crate::ui::color_enabled() && std::io::stdout().is_terminal() {
         println!(
             "\x1b[{}m{}\x1b[0m",
             if success { "42;30" } else { "41;97" },

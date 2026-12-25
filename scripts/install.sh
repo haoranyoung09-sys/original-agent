@@ -10,14 +10,15 @@
 
 set -eu
 version=${1:-latest}
-case "$version" in
-  latest) ;;
-  v[0-9]*.[0-9]*.[0-9]*) ;;
-  *) echo 'Expected latest or vX.Y.Z' >&2; exit 1 ;;
-esac
-case "$version" in
-  *[!a-zA-Z0-9.-]*) echo 'Invalid version characters' >&2; exit 1 ;;
-esac
+if [ "$version" != "latest" ]; then
+  case "$version" in
+    *[!v0-9.]*) echo 'Expected latest or vX.Y.Z' >&2; exit 1 ;;
+  esac
+  if ! printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo 'Expected latest or vX.Y.Z' >&2
+    exit 1
+  fi
+fi
 
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64) asset=original-linux-x86_64 ;;
@@ -29,6 +30,12 @@ esac
 repo=haoranyoung09-sys/original-agent
 if [ -n "${ORIGINAL_INSTALL_BASE:-}" ]; then
   base=${ORIGINAL_INSTALL_BASE%/}
+  if [ ! -d "$base" ]; then
+    case "$base" in
+      https://*) ;;
+      *) echo 'Remote ORIGINAL_INSTALL_BASE must use HTTPS' >&2; exit 1 ;;
+    esac
+  fi
 else
   if [ "$version" = latest ]; then
     base="https://github.com/$repo/releases/latest/download"
@@ -84,11 +91,15 @@ fetch "$asset" "$tmp/$asset"
 fetch "$asset.sha256" "$tmp/$asset.sha256"
 
 checksum_line=$(tr -d '\r' <"$tmp/$asset.sha256" | head -n 1)
-hash=${checksum_line%% *}
-rest=${checksum_line#"$hash"}
-if [ -z "$rest" ] || [ "$checksum_line" = "$hash" ]; then
-  printf '%s  %s\n' "$hash" "$asset" >"$tmp/$asset.sha256"
+hash=$(printf '%s\n' "$checksum_line" | awk '{print $1}')
+case "$hash" in
+  *[!0-9a-fA-F]*|'') echo 'Invalid checksum format' >&2; exit 1 ;;
+esac
+if [ "${#hash}" -ne 64 ]; then
+  echo 'Invalid checksum length' >&2
+  exit 1
 fi
+printf '%s  %s\n' "$hash" "$asset" >"$tmp/$asset.sha256"
 
 (
   cd "$tmp"

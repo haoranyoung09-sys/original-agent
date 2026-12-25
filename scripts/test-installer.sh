@@ -18,6 +18,10 @@ assert_fail() {
 }
 
 assert_fail 'invalid version rejected' sh "$installer" '../invalid'
+assert_fail 'non-numeric version rejected' sh "$installer" 'v1a.2.3'
+assert_fail 'insecure HTTP base rejected' \
+  env ORIGINAL_INSTALL_BASE='http://example.com/releases' ORIGINAL_INSTALL_NO_PATH=1 \
+  sh "$installer"
 
 # Detect asset name the same way install.sh does.
 case "$(uname -s)/$(uname -m)" in
@@ -53,6 +57,22 @@ installed=$(cat "$bindir/original")
 test "$installed" = "$payload"
 echo 'PASS: local fixture installs with SHA-256 check'
 pass=$((pass + 1))
+
+# CRLF checksum file succeeds
+saved_hash=$(awk '{print $1}' "$fixture/$asset.sha256")
+printf '%s  %s\r\n' "$saved_hash" "$asset" >"$fixture/$asset.sha256"
+ORIGINAL_INSTALL_BASE=$fixture \
+ORIGINAL_INSTALL_BIN=$bindir \
+ORIGINAL_INSTALL_NO_PATH=1 \
+  sh "$installer" v0.3.5
+echo 'PASS: CRLF checksum file verified cleanly'
+pass=$((pass + 1))
+
+# invalid checksum format rejected
+printf 'not-a-sha256  %s\n' "$asset" >"$fixture/$asset.sha256"
+assert_fail 'invalid checksum format rejected' \
+  env ORIGINAL_INSTALL_BASE=$fixture ORIGINAL_INSTALL_BIN=$bindir ORIGINAL_INSTALL_NO_PATH=1 \
+  sh "$installer"
 
 # mismatch
 printf '%s  %s\n' '0000000000000000000000000000000000000000000000000000000000000000' "$asset" >"$fixture/$asset.sha256"

@@ -176,9 +176,11 @@ mod tests {
 
     #[test]
     fn session_from_config_login_flag() {
-        let mut cfg = Config::default();
-        cfg.model = "m".into();
-        cfg.base_url = "https://example.com".into();
+        let cfg = Config {
+            model: "m".into(),
+            base_url: "https://example.com".into(),
+            ..Config::default()
+        };
         let s = SessionState::from_config(&cfg, true);
         assert!(s.logged_in);
         assert_eq!(s.model, "m");

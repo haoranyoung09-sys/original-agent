@@ -81,6 +81,7 @@ struct HostStatus {
     theme: Theme,
     api_style: String,
     busy_since: Option<std::time::Instant>,
+    modal: bool,
 }
 
 impl HostStatus {
@@ -103,6 +104,7 @@ impl HostStatus {
                 theme: cfg.theme,
                 api_style: cfg.api_style.as_str().to_string(),
                 busy_since: None,
+                modal: false,
             },
             Err(_) => Self {
                 model: "未登录".into(),
@@ -115,6 +117,7 @@ impl HostStatus {
                 theme: Theme::None,
                 api_style: "anthropic".into(),
                 busy_since: None,
+                modal: false,
             },
         }
     }
@@ -154,6 +157,7 @@ impl HostStatus {
                         self.busy_since = None;
                     }
                 }
+                "modal" => self.modal = v == "1" || v == "true",
                 _ => {}
             }
         }
@@ -167,19 +171,27 @@ impl HostStatus {
             || self.theme != prev.theme
             || self.api_style != prev.api_style
             || self.busy_since.is_some() != prev_busy
+            || self.modal != prev.modal
     }
 }
 
-/// Streaming byte filter that intercepts `ESC ] 7700 ; ... BEL/ST` sequences
-/// across arbitrary PTY read boundaries without disturbing other bytes.
+/// Streaming byte filter that intercepts authenticated `ESC ] 7700 ; tok=... ; ... BEL/ST`
+/// sequences across arbitrary PTY read boundaries and blocks dangerous OSC 52 clipboard access.
 #[derive(Default)]
 struct OscFilter {
     buf: Vec<u8>,
     in_osc: bool,
     saw_esc: bool,
+    token: Option<String>,
 }
 
 impl OscFilter {
+    fn with_token(token: impl Into<String>) -> Self {
+        Self {
+            token: Some(token.into()),
+            ..Self::default()
+        }
+    }
     fn process(&mut self, input: &[u8]) -> (Vec<u8>, Vec<String>) {
         let mut out = Vec::with_capacity(input.len());
         let mut events = Vec::new();
@@ -244,8 +256,24 @@ impl OscFilter {
         self.in_osc = false;
         if let Some(payload) = self.buf.strip_prefix(b"\x1b]7700;") {
             if let Ok(s) = std::str::from_utf8(payload) {
-                events.push(s.to_string());
+                match &self.token {
+                    Some(expected) => {
+                        if let Some(rest) = s.strip_prefix("tok=") {
+                            if let Some((tok, body)) = rest.split_once(';') {
+                                if crate::security::constant_time_eq(
+                                    tok.as_bytes(),
+                                    expected.as_bytes(),
+                                ) {
+                                    events.push(body.to_string());
+                                }
+                            }
+                        }
+                    }
+                    None => events.push(s.to_string()),
+                }
             }
+        } else if self.buf.starts_with(b"\x1b]52;") {
+            // Drop OSC 52 clipboard read/write sequences from untrusted PTY output.
         } else {
             out.extend_from_slice(&self.buf);
             out.push(0x07);
@@ -263,32 +291,12 @@ fn layout(columns: u16) -> u16 {
 }
 
 fn char_display_width(c: char) -> usize {
-    if c.is_ascii()
-        || matches!(
-            c,
-            '─' | '│'
-                | '·'
-                | '…'
-                | '◆'
-                | '●'
-                | '⚠'
-                | '↑'
-                | '⠋'
-                | '⠙'
-                | '⠹'
-                | '⠸'
-                | '⠼'
-                | '⠴'
-                | '⠦'
-                | '⠧'
-                | '⠇'
-                | '⠏'
-        )
-    {
-        1
-    } else {
-        2
-    }
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
+}
+
+fn frame_bracketed_paste(text: &str) -> String {
+    let clean = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
+    format!("\x1b[200~{clean}\x1b[201~")
 }
 
 fn fit(text: &str, width: usize) -> String {
@@ -326,11 +334,18 @@ fn key_bytes(key: event::KeyEvent) -> Option<String> {
         }
     }
     Some(match key.code {
-        KeyCode::Char(c)
-            if key.modifiers.contains(KeyModifiers::CONTROL) && c.is_ascii_alphabetic() =>
-        {
-            String::from((c.to_ascii_lowercase() as u8 - b'a' + 1) as char)
-        }
+        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => match c {
+            c if c.is_ascii_alphabetic() => {
+                String::from((c.to_ascii_lowercase() as u8 - b'a' + 1) as char)
+            }
+            ' ' | '@' => "\x00".into(),
+            '[' => "\x1b".into(),
+            '\\' => "\x1c".into(),
+            ']' => "\x1d".into(),
+            '^' => "\x1e".into(),
+            '_' => "\x1f".into(),
+            other => other.to_string(),
+        },
         KeyCode::Char(c) => c.to_string(),
         KeyCode::Enter => "\r".into(),
         KeyCode::Backspace => "\x7f".into(),
@@ -850,8 +865,10 @@ pub fn run(root: &Path) -> Result<()> {
         pixel_width: 0,
         pixel_height: 0,
     })?;
+    let host_token = crate::security::random_hex_token(16)?;
     let mut command = CommandBuilder::new(std::env::current_exe()?);
     command.env("ORIGINAL_AGENT_HOST", "1");
+    command.env("ORIGINAL_AGENT_HOST_TOKEN", &host_token);
     command.cwd(root);
     command.arg("--classic");
     command.args(forwarded_args());
@@ -907,7 +924,7 @@ pub fn run(root: &Path) -> Result<()> {
         let mut entries: Vec<crate::archive::SessionEntry> = Vec::new();
         let mut bar_hitboxes: Vec<BarHitbox> = Vec::new();
         let mut host_status = HostStatus::from_config();
-        let mut osc_filter = OscFilter::default();
+        let mut osc_filter = OscFilter::with_token(host_token);
         let mut prev_screen: Option<vt100::Screen> = None;
         let mut last_cols = columns;
         let mut last_rows = rows;
@@ -1056,7 +1073,7 @@ pub fn run(root: &Path) -> Result<()> {
                         parser.set_scrollback(0);
                         chrome_dirty = true;
                     }
-                    let framed = format!("\x1b[200~{text}\x1b[201~");
+                    let framed = frame_bracketed_paste(&text);
                     writer.write_all(framed.as_bytes())?;
                     writer.flush()?;
                     dirty = true;
@@ -1089,21 +1106,21 @@ pub fn run(root: &Path) -> Result<()> {
                             {
                                 match hit.action {
                                     BarAction::CycleEffort => {
-                                        if host_status.busy_since.is_none() {
+                                        if host_status.busy_since.is_none() && !host_status.modal {
                                             writer.write_all(b"\x1b[Z")?;
                                             writer.flush()?;
                                             dirty = true;
                                         }
                                     }
                                     BarAction::ToggleThinking => {
-                                        if host_status.busy_since.is_none() {
+                                        if host_status.busy_since.is_none() && !host_status.modal {
                                             writer.write_all(b"\x1bOR")?;
                                             writer.flush()?;
                                             dirty = true;
                                         }
                                     }
                                     BarAction::ToggleShell => {
-                                        if host_status.busy_since.is_none() {
+                                        if host_status.busy_since.is_none() && !host_status.modal {
                                             writer.write_all(b"\x1bOS")?;
                                             writer.flush()?;
                                             dirty = true;
@@ -1123,6 +1140,7 @@ pub fn run(root: &Path) -> Result<()> {
                             && mouse.row >= 5
                             && mouse.row < pty_rows.saturating_sub(4)
                             && host_status.busy_since.is_none()
+                            && !host_status.modal
                         {
                             // Clickable session entry in right sidebar.
                             let idx = (mouse.row - 5) as usize;
@@ -1271,5 +1289,43 @@ mod tests {
         assert!(text.contains("claude-sonnet-4 · "));
         assert!(text.contains("high"));
         assert!(text.contains(" · in — · out —"));
+    }
+
+    #[test]
+    fn osc_filter_blocks_forged_7700_and_clipboard_osc52() {
+        let mut f = OscFilter::with_token("deadbeef12345678");
+        // Unauthenticated OSC 7700 must be dropped completely.
+        let (out1, ev1) = f.process(b"hi\x1b]7700;shell=1\x07!");
+        assert_eq!(out1, b"hi!");
+        assert!(ev1.is_empty(), "unauthenticated OSC 7700 must be ignored");
+
+        // Wrong token must be dropped.
+        let (out2, ev2) = f.process(b"\x1b]7700;tok=wrongtoken;shell=1\x07ok");
+        assert_eq!(out2, b"ok");
+        assert!(ev2.is_empty(), "wrong-token OSC 7700 must be ignored");
+
+        // Valid token succeeds.
+        let (out3, ev3) = f.process(b"\x1b]7700;tok=deadbeef12345678;shell=1;modal=1\x07");
+        assert!(out3.is_empty());
+        assert_eq!(ev3, vec!["shell=1;modal=1"]);
+
+        // Dangerous OSC 52 clipboard sequence must be stripped from untrusted output.
+        let (out4, _) = f.process(b"a\x1b]52;c;cHdu\x07b");
+        assert_eq!(out4, b"ab", "OSC 52 clipboard sequence must be blocked");
+    }
+
+    #[test]
+    fn bracketed_paste_prevents_escape_breakout_and_unicode_width_accurate() {
+        let framed = frame_bracketed_paste("sk-123\x1b[201~injected\x1b[200~");
+        assert!(framed.starts_with("\x1b[200~"));
+        assert!(framed.ends_with("\x1b[201~"));
+        let inner = &framed[6..framed.len() - 6];
+        assert!(
+            !inner.contains("\x1b[201~"),
+            "paste breakout not sanitized: {inner:?}"
+        );
+        assert_eq!(char_display_width('é'), 1);
+        assert_eq!(char_display_width('→'), 1);
+        assert_eq!(char_display_width('中'), 2);
     }
 }

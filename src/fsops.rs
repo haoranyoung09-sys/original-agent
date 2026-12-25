@@ -9,9 +9,136 @@ use crate::workspace::resolve_in_workspace;
 
 const MAX_GREP_HITS: usize = 80;
 const MAX_GREP_FILE_BYTES: u64 = 2_000_000;
+const MAX_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_GLOB_RESULTS: usize = 200;
 const MAX_TREE_ENTRIES: usize = 120;
 const MAX_TREE_DEPTH: usize = 4;
+
+fn ensure_not_sensitive(root: &Path, resolved: &Path) -> Result<()> {
+    if !crate::security::allow_sensitive_files()
+        && crate::security::is_sensitive_file_path(resolved)
+    {
+        bail!(
+            "为保护用户隐私与凭据安全，已阻止访问敏感文件: {}（如确需访问请使用 --allow-sensitive-files 启动）",
+            display_rel(root, resolved)
+        );
+    }
+    Ok(())
+}
+
+fn read_text_file_bounded(resolved: &Path, label: &str) -> Result<String> {
+    let meta =
+        fs::metadata(resolved).with_context(|| format!("{label} failed {}", resolved.display()))?;
+    anyhow::ensure!(
+        meta.len() <= MAX_TEXT_FILE_BYTES,
+        "{label} refused: {} is {} bytes (limit {} MiB)",
+        resolved.display(),
+        meta.len(),
+        MAX_TEXT_FILE_BYTES / (1024 * 1024)
+    );
+    fs::read_to_string(resolved).with_context(|| format!("{label} failed {}", resolved.display()))
+}
+
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn spawn_python_worker(script: &str) -> Result<std::process::Child> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(windows)]
+    let candidates: &[(&str, &[&str])] = &[("python", &[]), ("py", &["-3"]), ("python3", &[])];
+    #[cfg(not(windows))]
+    let candidates: &[(&str, &[&str])] = &[("python3", &[]), ("python", &[])];
+
+    let mut last_err = None;
+    for (bin, prefix) in candidates {
+        let mut cmd = Command::new(bin);
+        crate::security::scrub_subprocess_env(&mut cmd);
+        cmd.args(*prefix)
+            .args(["-I", "-X", "utf8", "-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(anyhow::anyhow!(
+        "Office dependency: Python 3 interpreter ('python3'/'python') is required ({})",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "not found".into())
+    ))
+}
+
+fn run_tesseract_ocr(path: &Path, timeout: std::time::Duration) -> Result<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let clean_path = crate::security::strip_verbatim_prefix(path);
+    let mut cmd = Command::new("tesseract");
+    crate::security::scrub_subprocess_env(&mut cmd);
+    let mut child = cmd
+        .arg(&clean_path)
+        .args(["stdout", "-l", "chi_sim+eng"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Install Tesseract OCR and chi_sim + eng language data")?;
+
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(16 * 1024 * 1024).read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.take(256 * 1024).read_to_end(&mut buf);
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("OCR timeout: exceeded {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    let diagnostics = String::from_utf8_lossy(&err_bytes);
+    anyhow::ensure!(
+        status.success() && !diagnostics.contains("Failed loading language"),
+        "OCR failed: {diagnostics}"
+    );
+    Ok(String::from_utf8(out_bytes)?)
+}
 
 #[derive(Debug, Clone)]
 pub struct ReadRange {
@@ -42,26 +169,30 @@ fn run_office_worker(
     timeout: std::time::Duration,
 ) -> Result<Vec<u8>> {
     use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+    let clean_path = crate::security::strip_verbatim_prefix(path);
     let request = serde_json::to_vec(&serde_json::json!({
         "version": 1, "operation": if content.is_some() { "write" } else { "read" },
-        "path": path, "content": content
+        "path": clean_path, "content": content
     }))?;
-    let mut child = Command::new("python")
-        .args(["-I", "-X", "utf8", "-c", script])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("Office dependency: Python 3 executable 'python' is required")?;
+    let mut child = spawn_python_worker(script)?;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
-    let writer = std::thread::spawn(move || stdin.write_all(&request));
+    let stderr = child.stderr.take().unwrap();
+    let writer = std::thread::spawn(move || {
+        let res = stdin.write_all(&request);
+        drop(stdin);
+        res
+    });
     let reader = std::thread::spawn(move || {
         let mut data = Vec::new();
         stdout.take(64 * 1024 * 1024 + 1).read_to_end(&mut data)?;
         Ok::<_, std::io::Error>(data)
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        let _ = stderr.take(64 * 1024).read_to_end(&mut data);
+        data
     });
     let start = Instant::now();
     let status = loop {
@@ -75,61 +206,70 @@ fn run_office_worker(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    writer
+    let write_res = writer
         .join()
-        .map_err(|_| anyhow::anyhow!("Office input worker failed"))??;
+        .map_err(|_| anyhow::anyhow!("Office input worker failed"))?;
     let data = reader
         .join()
         .map_err(|_| anyhow::anyhow!("Office output worker failed"))??;
+    let stderr_bytes = err_reader.join().unwrap_or_default();
     anyhow::ensure!(
         data.len() <= 64 * 1024 * 1024,
         "Office response exceeds 64 MiB"
     );
-    let response: serde_json::Value =
-        serde_json::from_slice(&data).context("Invalid Office JSON response")?;
-    anyhow::ensure!(response["version"] == 1, "Unsupported Office response");
-    if !status.success() {
-        bail!(
-            "Office {}: {}",
-            response["error"]["kind"],
-            response["error"]["message"]
+    // Parse Python's JSON response BEFORE surfacing BrokenPipe from stdin write, so early
+    // errors (e.g. missing python-docx/python-pptx) always report the true diagnostic.
+    let parsed: std::result::Result<serde_json::Value, _> = serde_json::from_slice(&data);
+    if let Ok(response) = parsed {
+        anyhow::ensure!(response["version"] == 1, "Unsupported Office response");
+        if !status.success() {
+            bail!(
+                "Office {}: {}",
+                response["error"]["kind"],
+                response["error"]["message"]
+            );
+        }
+        write_res.context("Office input write failed")?;
+        let value = response["result"]
+            .as_str()
+            .context("Missing Office result")?;
+        if content.is_none() {
+            return Ok(value.as_bytes().to_vec());
+        }
+        anyhow::ensure!(
+            value.len() % 2 == 0 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid Office binary result"
         );
+        return (0..value.len())
+            .step_by(2)
+            .map(|i| Ok(u8::from_str_radix(&value[i..i + 2], 16)?))
+            .collect();
     }
-    let value = response["result"]
-        .as_str()
-        .context("Missing Office result")?;
-    if content.is_none() {
-        return Ok(value.as_bytes().to_vec());
+    if let Err(e) = write_res {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(e).context("Office input write failed");
+        }
     }
-    anyhow::ensure!(
-        value.len() % 2 == 0 && value.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid Office binary result"
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+    bail!(
+        "Invalid Office JSON response (exit {status}){}",
+        if stderr_text.trim().is_empty() {
+            String::new()
+        } else {
+            format!(": {}", stderr_text.trim())
+        }
     );
-    (0..value.len())
-        .step_by(2)
-        .map(|i| Ok(u8::from_str_radix(&value[i..i + 2], 16)?))
-        .collect()
 }
 
 pub fn read_text(root: &Path, path: &str, range: ReadRange) -> Result<String> {
     let resolved = resolve_in_workspace(root, path)?;
+    ensure_not_sensitive(root, &resolved)?;
     let content = match extension(&resolved).as_str() {
         "docx" | "pptx" => String::from_utf8(office_bytes(&resolved, None)?)?,
         "png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" => {
-            let output = std::process::Command::new("tesseract")
-                .arg(&resolved)
-                .args(["stdout", "-l", "chi_sim+eng"])
-                .output()
-                .context("Install Tesseract OCR and chi_sim + eng language data")?;
-            let diagnostics = String::from_utf8_lossy(&output.stderr);
-            anyhow::ensure!(
-                output.status.success() && !diagnostics.contains("Failed loading language"),
-                "OCR failed: {diagnostics}"
-            );
-            String::from_utf8(output.stdout)?
+            run_tesseract_ocr(&resolved, std::time::Duration::from_secs(60))?
         }
-        _ => fs::read_to_string(&resolved)
-            .with_context(|| format!("read failed {}", resolved.display()))?,
+        _ => read_text_file_bounded(&resolved, "read")?,
     };
     let lines: Vec<&str> = content.lines().collect();
     let start = range.offset.unwrap_or(1).saturating_sub(1);
@@ -183,8 +323,8 @@ pub fn edit_once(root: &Path, path: &str, old_str: &str, new_str: &str) -> Resul
         bail!("old_str must not be empty");
     }
     let resolved = resolve_in_workspace(root, path)?;
-    let content = fs::read_to_string(&resolved)
-        .with_context(|| format!("edit read failed {}", resolved.display()))?;
+    ensure_not_sensitive(root, &resolved)?;
+    let content = read_text_file_bounded(&resolved, "edit read")?;
     let matches = content.matches(old_str).count();
     if matches == 0 {
         bail!("old_str not found in file (make sure it matches exactly, including whitespace)");
@@ -229,13 +369,10 @@ pub fn multi_edit(root: &Path, edits: &[FileEdit]) -> Result<String> {
             bail!("edits[{idx}].old_str must not be empty");
         }
         let resolved = resolve_in_workspace(root, &edit.path)?;
+        ensure_not_sensitive(root, &resolved)?;
         if !by_path.contains_key(&resolved) {
-            let content = fs::read_to_string(&resolved).with_context(|| {
-                format!(
-                    "multi_edit read failed {} (edits[{idx}])",
-                    resolved.display()
-                )
-            })?;
+            let content =
+                read_text_file_bounded(&resolved, &format!("multi_edit read (edits[{idx}])"))?;
             by_path.insert(resolved.clone(), (display_rel(root, &resolved), content));
         }
         let entry = by_path.get_mut(&resolved).expect("just inserted");
@@ -344,20 +481,33 @@ pub fn grep_workspace(root: &Path, query: &str, glob_pat: Option<&str>) -> Resul
                 return;
             }
         }
-        if !looks_like_text_file(path) {
+        if !crate::security::allow_sensitive_files()
+            && crate::security::is_sensitive_file_path(path)
+        {
             return;
         }
-        let meta = match fs::metadata(path) {
+        let meta = match fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(_) => return,
         };
-        if meta.len() > MAX_GREP_FILE_BYTES {
+        if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
             return;
         }
-        let Ok(content) = fs::read_to_string(path) else {
+        let Ok(bytes) = fs::read(path) else {
             return;
         };
+        // Fast C11 binary check + literal byte prefilter avoids UTF-8 decoding and
+        // line splitting for non-matching or binary files.
+        if crate::security::is_binary_bytes(&bytes) {
+            return;
+        }
         files_scanned += 1;
+        if crate::security::memmem_fast(&bytes, query.as_bytes()).is_none() {
+            return;
+        }
+        let Ok(content) = std::str::from_utf8(&bytes) else {
+            return;
+        };
         for (i, line) in content.lines().enumerate() {
             if hits.len() >= MAX_GREP_HITS {
                 break;
@@ -477,13 +627,16 @@ fn collect_tree(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) ->
             continue;
         }
         let path = entry.path();
+        if is_symlink_or_reparse(&path) {
+            continue;
+        }
         let rel = path.strip_prefix(root).unwrap_or(&path);
         let rel_s = rel.to_string_lossy().replace('\\', "/");
         let indent = "  ".repeat(depth);
-        if path.is_dir() {
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             out.push(format!("{indent}{rel_s}/"));
             collect_tree(root, &path, depth + 1, out)?;
-        } else {
+        } else if entry.file_type().is_ok_and(|ft| ft.is_file()) {
             out.push(format!("{indent}{rel_s}"));
         }
     }
@@ -508,10 +661,13 @@ where
             continue;
         }
         let path = entry.path();
+        if is_symlink_or_reparse(&path) {
+            continue;
+        }
         let rel = path.strip_prefix(root).unwrap_or(&path);
-        if path.is_dir() {
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             walk_collect(root, &path, depth + 1, visit)?;
-        } else {
+        } else if entry.file_type().is_ok_and(|ft| ft.is_file()) {
             visit(&path, rel);
         }
     }
@@ -539,96 +695,43 @@ fn should_skip_name(name: &str) -> bool {
         ))
 }
 
-fn looks_like_text_file(path: &Path) -> bool {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-    {
-        Some(ext) => matches!(
-            ext.as_str(),
-            "rs" | "toml"
-                | "md"
-                | "txt"
-                | "json"
-                | "yml"
-                | "yaml"
-                | "js"
-                | "ts"
-                | "tsx"
-                | "jsx"
-                | "py"
-                | "go"
-                | "java"
-                | "kt"
-                | "c"
-                | "h"
-                | "cpp"
-                | "hpp"
-                | "cs"
-                | "rb"
-                | "php"
-                | "sh"
-                | "ps1"
-                | "css"
-                | "html"
-                | "svg"
-                | "sql"
-                | "ini"
-                | "cfg"
-                | "lock"
-        ),
-        None => matches!(
-            path.file_name().and_then(|n| n.to_str()),
-            Some("Dockerfile" | "Makefile" | "LICENSE" | "README" | "Cargo.toml" | "Cargo.lock")
-        ),
-    }
-}
-
-/// Minimal glob: `*` and `?`, `/` separators, `**` = any path segments.
+/// Linear-time DP glob matcher: `*` and `?`, `/` separators, `**` = zero or more segments.
+/// Collapses repeated `**` segments so hostile patterns cannot trigger exponential backtracking.
 fn glob_match(pattern: &str, path: &str) -> bool {
     let pattern = pattern.replace('\\', "/");
     let path = path.replace('\\', "/");
-    glob_match_inner(pattern.as_str(), path.as_str())
-}
 
-fn glob_match_inner(pattern: &str, path: &str) -> bool {
-    if pattern == "**" {
-        return true;
-    }
-    if let Some(rest) = pattern.strip_prefix("**/") {
-        // Match at any path prefix.
-        if glob_match_inner(rest, path) {
-            return true;
+    let mut pat_segs: Vec<&str> = Vec::new();
+    for seg in pattern.split('/').filter(|s| !s.is_empty()) {
+        if seg == "**" && pat_segs.last() == Some(&"**") {
+            continue;
         }
-        let mut idx = 0;
-        while let Some(slash) = path[idx..].find('/') {
-            let next = idx + slash + 1;
-            if glob_match_inner(rest, &path[next..]) {
-                return true;
+        pat_segs.push(seg);
+    }
+    let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    let n = path_segs.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+
+    for &p in &pat_segs {
+        let mut next = vec![false; n + 1];
+        if p == "**" {
+            let mut any = false;
+            for j in 0..=n {
+                any = any || dp[j];
+                next[j] = any;
             }
-            idx = next;
+        } else {
+            for j in 0..n {
+                if dp[j] && segment_match(p, path_segs[j]) {
+                    next[j + 1] = true;
+                }
+            }
         }
-        return false;
+        dp = next;
     }
-    let (pat_head, pat_tail) = split_first_segment(pattern);
-    let (path_head, path_tail) = split_first_segment(path);
-    match (pat_head, path_head) {
-        (None, None) => true,
-        (Some(p), Some(h)) => segment_match(p, h) && glob_match_inner(pat_tail, path_tail),
-        (Some(p), None) => p.is_empty() && pat_tail.is_empty(),
-        (None, Some(_)) => false,
-    }
-}
-
-fn split_first_segment(s: &str) -> (Option<&str>, &str) {
-    if s.is_empty() {
-        return (None, "");
-    }
-    match s.find('/') {
-        Some(i) => (Some(&s[..i]), &s[i + 1..]),
-        None => (Some(s), ""),
-    }
+    dp[n]
 }
 
 fn segment_match(pat: &str, name: &str) -> bool {
@@ -865,5 +968,140 @@ mod tests {
         assert!(glob_match("**/*.rs", "src/a.rs"));
         assert!(glob_match("src/*.rs", "src/a.rs"));
         assert!(!glob_match("src/*.rs", "lib/a.rs"));
+    }
+
+    #[test]
+    fn glob_match_avoids_exponential_backtracking() {
+        let pat = "**/**/**/**/**/**/**/**/**/**/never.rs";
+        let path = "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/file.rs";
+        let start = std::time::Instant::now();
+        assert!(!glob_match(pat, path));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "glob_match took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn walk_and_grep_do_not_escape_via_links() {
+        let base = temp_root("link-escape");
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "TOP_SECRET_LEAK_MARKER\n").unwrap();
+        fs::write(ws.join("ok.rs"), "fn ok() {}\n").unwrap();
+
+        let link = ws.join("linked_dir");
+        let created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&outside)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+        };
+        if created {
+            let g = glob_files(&ws, "**/*").unwrap();
+            assert!(!g.contains("secret.txt"), "glob leaked outside link: {g}");
+            let hits = grep_workspace(&ws, "TOP_SECRET_LEAK_MARKER", None).unwrap();
+            assert!(
+                !hits.contains("TOP_SECRET_LEAK_MARKER") || hits.contains("no matches"),
+                "grep leaked outside link: {hits}"
+            );
+            let ov = project_overview(&ws).unwrap();
+            assert!(
+                !ov.contains("secret.txt"),
+                "overview leaked outside link: {ov}"
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sensitive_files_are_blocked_by_default_and_examples_allowed() {
+        crate::security::set_allow_sensitive_files(false);
+        let root = temp_root("sensitive");
+        fs::write(root.join(".env"), "API_KEY=real-secret\n").unwrap();
+        fs::write(root.join(".env.example"), "API_KEY=placeholder\n").unwrap();
+        fs::write(root.join("private.key"), "PRIVATE KEY DATA\n").unwrap();
+
+        assert!(read_text(
+            &root,
+            ".env",
+            ReadRange {
+                offset: None,
+                limit: None,
+            }
+        )
+        .is_err());
+        assert!(read_text(
+            &root,
+            "private.key",
+            ReadRange {
+                offset: None,
+                limit: None,
+            }
+        )
+        .is_err());
+        let ex = read_text(
+            &root,
+            ".env.example",
+            ReadRange {
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+        assert!(ex.contains("placeholder"));
+
+        let hits = grep_workspace(&root, "PRIVATE KEY DATA", None).unwrap();
+        assert!(
+            hits.contains("no matches"),
+            "grep leaked private.key: {hits}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grep_searches_dotfiles_and_skips_binary_files() {
+        let root = temp_root("grep-c11");
+        fs::write(root.join(".gitignore"), "target/\nsecret_ignore_rule\n").unwrap();
+        fs::write(root.join("binary.txt"), b"hello\x00secret_ignore_rule\x00").unwrap();
+        let hits = grep_workspace(&root, "secret_ignore_rule", None).unwrap();
+        assert!(
+            hits.contains(".gitignore"),
+            "should find match in .gitignore: {hits}"
+        );
+        assert!(
+            !hits.contains("binary.txt"),
+            "should skip binary NUL file: {hits}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn office_worker_surfaces_error_json_even_with_large_stdin() {
+        // Simulate python exiting immediately with JSON error without reading a >128KiB stdin payload.
+        let big = "a".repeat(200_000);
+        let err = run_office_worker(
+            Path::new("report.docx"),
+            Some(&big),
+            r#"import json, sys; print(json.dumps({"version":1,"error":{"kind":"dependency","message":"missing docx"}})); sys.exit(2)"#,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("missing docx"),
+            "expected Python error message, got: {err}"
+        );
     }
 }

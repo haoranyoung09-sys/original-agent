@@ -29,8 +29,9 @@ fn display_path(path: &std::path::Path) -> String {
 }
 
 fn thought_block(text: &str, styled: bool) -> String {
+    let clean = crate::security::sanitize_terminal_text(text);
     let block = std::iter::once("思考".to_owned())
-        .chain(text.lines().map(|line| format!("│ {line}")))
+        .chain(clean.lines().map(|line| format!("│ {line}")))
         .collect::<Vec<_>>()
         .join("\n");
     if styled {
@@ -51,22 +52,25 @@ pub fn print_thought(text: &str) {
 }
 
 pub fn print_answer(text: &str) {
-    if !text.trim().is_empty() {
-        println!("{text}\n");
+    let clean = crate::security::sanitize_terminal_text(text);
+    if !clean.trim().is_empty() {
+        println!("{clean}\n");
     }
 }
 
 pub fn print_answer_chunk(text: &str) {
     use std::io::Write;
-    if !text.is_empty() {
-        print!("{text}");
+    let clean = crate::security::sanitize_terminal_text(text);
+    if !clean.is_empty() {
+        print!("{clean}");
         let _ = std::io::stdout().flush();
     }
 }
 
 pub fn print_thought_chunk(text: &str, started: &mut bool) {
     use std::io::{IsTerminal, Write};
-    if text.is_empty() {
+    let clean = crate::security::sanitize_terminal_text(text);
+    if clean.is_empty() {
         return;
     }
     let styled = color_enabled() && std::io::stderr().is_terminal();
@@ -78,7 +82,7 @@ pub fn print_thought_chunk(text: &str, started: &mut bool) {
             eprint!("思考\n│ ");
         }
     }
-    for ch in text.chars() {
+    for ch in clean.chars() {
         if ch == '\n' {
             eprint!("\n│ ");
         } else {
@@ -366,7 +370,8 @@ pub fn print_help_panel() {
 /theme [dark|light|none] 切换面板配色主题
 /resume [ID]      恢复最近一次或指定 ID 的历史会话继续对话
 /usage            当前会话 token 用量
-/history [ID]     列出项目归档（也可直接点击右侧栏会话）或查看记录
+/history [ID]     列出项目归档、查看记录，或 /history delete <ID> / /history clear
+/privacy          查看安全与隐私保护状态（凭据加密、敏感文件拦截、脱敏、无痕模式）
 /diff / /undo     查看文件工具改动 diff（着色） / 回退改动
 /status           状态与运行时开关
 /clear            清空对话（用量保留）
@@ -412,11 +417,37 @@ fn sanitize_osc(s: &str) -> String {
         .collect()
 }
 
+static HOST_IPC_TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Read the per-session host IPC token once and immediately remove it from the environment
+/// so no tool subprocess can observe or spoof fullscreen host OSC 7700 frames.
+pub fn init_host_ipc() {
+    let _ = HOST_IPC_TOKEN.get_or_init(|| {
+        let tok = std::env::var("ORIGINAL_AGENT_HOST_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        std::env::remove_var("ORIGINAL_AGENT_HOST_TOKEN");
+        tok
+    });
+}
+
+pub fn emit_host_osc(payload: &str) {
+    if std::env::var_os("ORIGINAL_AGENT_HOST").is_none() {
+        return;
+    }
+    let Some(token) = HOST_IPC_TOKEN.get().and_then(Option::as_deref) else {
+        return;
+    };
+    use std::io::Write;
+    print!("\x1b]7700;tok={token};{payload}\x07");
+    let _ = std::io::stdout().flush();
+}
+
 pub fn emit_host_status(session: &SessionState, cfg: &Config) {
     if std::env::var_os("ORIGINAL_AGENT_HOST").is_none() {
         return;
     }
-    use std::io::Write;
     let model = if session.logged_in && !session.model.is_empty() {
         session.model.as_str()
     } else {
@@ -446,8 +477,8 @@ pub fn emit_host_status(session: &SessionState, cfg: &Config) {
         "0"
     };
     let logged_in = if session.logged_in { "1" } else { "0" };
-    print!(
-        "\x1b]7700;model={};effort={};shell={};thinking={};logged_in={};ctx={};cost={};theme={};api_style={}\x07",
+    let payload = format!(
+        "model={};effort={};shell={};thinking={};logged_in={};ctx={};cost={};theme={};api_style={}",
         sanitize_osc(model),
         session.effort.as_str(),
         shell,
@@ -458,16 +489,15 @@ pub fn emit_host_status(session: &SessionState, cfg: &Config) {
         cfg.theme.as_str(),
         session.api_style.as_str(),
     );
-    let _ = std::io::stdout().flush();
+    emit_host_osc(&payload);
 }
 
 pub fn emit_host_busy(busy: bool) {
-    if std::env::var_os("ORIGINAL_AGENT_HOST").is_none() {
-        return;
-    }
-    use std::io::Write;
-    print!("\x1b]7700;busy={}\x07", if busy { "1" } else { "0" });
-    let _ = std::io::stdout().flush();
+    emit_host_osc(if busy { "busy=1" } else { "busy=0" });
+}
+
+pub fn emit_host_modal(modal: bool) {
+    emit_host_osc(if modal { "modal=1" } else { "modal=0" });
 }
 
 pub fn set_window_title() {
