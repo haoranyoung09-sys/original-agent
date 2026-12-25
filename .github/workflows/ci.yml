@@ -17,13 +17,18 @@ jobs:
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets
       - run: cargo build --locked --release
+      - name: Offline installer fixture tests (macOS)
+        if: runner.os == 'macOS'
+        run: sh scripts/test-installer.sh
   installer:
     # Do not use shell: ${{ matrix.shell }} — GitHub evaluates `shell` before the
     # matrix context exists and fails with: Unrecognized named-value: 'matrix'.
+    # macOS installer fixture runs in the `test (macos-latest)` job above to avoid
+    # requesting two simultaneous macOS arm64 runners (which can exceed runner capacity).
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-22.04, macos-latest]
+        os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

@@ -5,6 +5,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
+#[cfg(windows)]
 use base64::Engine as _;
 
 const DPAPI_PREFIX: &str = "dpapi:";
@@ -43,20 +44,25 @@ extern "C" {
     fn orig_secure_zero(ptr: *mut std::ffi::c_void, len: usize);
     fn orig_ct_eq(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> i32;
     fn orig_csprng_bytes(out: *mut u8, len: usize) -> i32;
+    #[cfg(windows)]
     fn orig_dpapi_protect(
         plain: *const u8,
         plain_len: usize,
         out_buf: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
+    #[cfg(windows)]
     fn orig_dpapi_unprotect(
         cipher: *const u8,
         cipher_len: usize,
         out_buf: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
+    #[cfg(windows)]
     fn orig_dpapi_free(buf: *mut u8, len: usize);
+    #[cfg(windows)]
     fn orig_restrict_path_owner_only(wide_path: *const u16, is_dir: i32) -> i32;
+    #[allow(dead_code)]
     fn orig_kill_process_group(pid: i32) -> i32;
     fn orig_is_binary_bytes(buf: *const u8, len: usize) -> i32;
     fn orig_memmem_fast(
