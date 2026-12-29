@@ -10,9 +10,15 @@ use std::{
 };
 
 const TOPIC_WIDTH: usize = 24;
+const MAX_RETAINED_SESSIONS: usize = 200;
 
 struct Archive {
     dir: PathBuf,
+    id: String,
+    cwd: PathBuf,
+    model: String,
+    started_unix: u64,
+    materialized: bool,
     secrets: Vec<String>,
     topic: Option<String>,
 }
@@ -406,30 +412,64 @@ pub fn register_secret(secret: &str) {
     }
 }
 
+fn ensure_materialized(archive: &mut Archive) -> Result<()> {
+    if archive.materialized {
+        return Ok(());
+    }
+    if let Some(sessions_root) = archive.dir.parent() {
+        crate::security::ensure_private_dir(sessions_root)?;
+    }
+    crate::security::ensure_private_dir(&archive.dir)?;
+    let mut meta = json!({
+        "id": archive.id,
+        "cwd": archive.cwd,
+        "model": archive.model,
+        "started_unix": archive.started_unix,
+    });
+    if let Some(topic) = &archive.topic {
+        meta["topic"] = json!(topic);
+    }
+    private_write(&archive.dir.join("metadata.json"), &meta.to_string(), false)?;
+    archive.materialized = true;
+    Ok(())
+}
+
+fn prune_stale_archives_in(sessions_root: &Path, max_keep: usize) {
+    let Ok(rd) = fs::read_dir(sessions_root) else {
+        return;
+    };
+    let mut valid_dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        if !dir.join("events.jsonl").exists() {
+            let _ = fs::remove_dir_all(&dir);
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        valid_dirs.push((name, dir));
+    }
+    if valid_dirs.len() > max_keep {
+        valid_dirs.sort_by(|a, b| id_sort_key(&b.0).cmp(&id_sort_key(&a.0)));
+        for (_, old_dir) in valid_dirs.into_iter().skip(max_keep) {
+            let _ = fs::remove_dir_all(old_dir);
+        }
+    }
+}
+
 pub fn start(root: &Path, model: &str, disabled: bool) -> Result<()> {
     if disabled {
         return Ok(());
     }
     let sessions_root = base()?;
-    crate::security::ensure_private_dir(&sessions_root)?;
-    let id = format!(
-        "{}-{}",
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-        std::process::id()
-    );
+    if sessions_root.exists() {
+        prune_stale_archives_in(&sessions_root, MAX_RETAINED_SESSIONS);
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let id = format!("{}-{}", now.as_nanos(), std::process::id());
     let dir = sessions_root.join(&id);
-    crate::security::ensure_private_dir(&dir)?;
-    private_write(
-        &dir.join("metadata.json"),
-        &json!({
-            "id": id,
-            "cwd": root,
-            "model": model,
-            "started_unix": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()
-        })
-        .to_string(),
-        false,
-    )?;
     let mut secrets = crate::security::all_env_api_keys();
     if let Ok(cfg) = crate::config::Config::load() {
         if let Some(key) = cfg.api_key {
@@ -442,6 +482,11 @@ pub fn start(root: &Path, model: &str, disabled: bool) -> Result<()> {
     secrets.dedup();
     *lock_active() = Some(Archive {
         dir,
+        id,
+        cwd: root.to_path_buf(),
+        model: model.to_string(),
+        started_unix: now.as_secs(),
+        materialized: false,
         secrets,
         topic: None,
     });
@@ -453,6 +498,10 @@ pub fn record(kind: &str, data: Value) {
     let Some(archive) = guard.as_mut() else {
         return;
     };
+    if let Err(e) = ensure_materialized(archive) {
+        eprintln!("Archive init failed: {e}");
+        return;
+    }
     let mut all_secrets = archive.secrets.clone();
     all_secrets.extend(crate::security::all_env_api_keys());
     all_secrets.sort();
@@ -506,6 +555,32 @@ fn delete_session_in(root: &Path, id: &str) -> Result<()> {
         *guard = None;
     }
     Ok(())
+}
+
+fn clear_all_sessions_in(root: &Path) -> Result<usize> {
+    if !root.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in fs::read_dir(root)? {
+        let dir = entry?.path();
+        if dir.is_dir() && fs::remove_dir_all(&dir).is_ok() {
+            removed += 1;
+        }
+    }
+    *lock_active() = None;
+    Ok(removed)
+}
+
+pub fn purge_all_in(config_dir: &Path) -> Result<usize> {
+    let sessions_removed = clear_all_sessions_in(&config_dir.join("sessions"))?;
+    let _ = fs::remove_file(config_dir.join("history"));
+    let _ = fs::remove_file(config_dir.join("llama-server.log"));
+    Ok(sessions_removed)
+}
+
+pub fn purge_all() -> Result<usize> {
+    purge_all_in(&crate::config::Config::config_dir()?)
 }
 
 fn clear_project_sessions_in(root: &Path, cwd: &Path) -> Result<usize> {
@@ -582,7 +657,11 @@ fn markdown(dir: &Path) -> Result<String> {
     Ok(out)
 }
 
-pub fn command(line: &str, cwd: &Path) -> Option<Result<String>> {
+fn command_with_root(
+    line: &str,
+    cwd: &Path,
+    sessions_root: Option<&Path>,
+) -> Option<Result<String>> {
     if line == "/sessions" {
         return Some(list_sessions(cwd, true));
     }
@@ -591,14 +670,32 @@ pub fn command(line: &str, cwd: &Path) -> Option<Result<String>> {
     }
     if line == "/history clear" {
         return Some((|| {
-            let removed = clear_project_sessions_in(&base()?, cwd)?;
+            let root = match sessions_root {
+                Some(r) => r.to_path_buf(),
+                None => base()?,
+            };
+            let removed = clear_project_sessions_in(&root, cwd)?;
             Ok(format!("已清除当前项目的 {removed} 条本地会话归档。"))
+        })());
+    }
+    if line == "/history clear all" {
+        return Some((|| {
+            let root = match sessions_root {
+                Some(r) => r.to_path_buf(),
+                None => base()?,
+            };
+            let removed = clear_all_sessions_in(&root)?;
+            Ok(format!("已清除全部项目的 {removed} 条本地会话归档。"))
         })());
     }
     if let Some(id) = line.strip_prefix("/history delete ") {
         let id = id.trim();
         return Some((|| {
-            delete_session_in(&base()?, id)?;
+            let root = match sessions_root {
+                Some(r) => r.to_path_buf(),
+                None => base()?,
+            };
+            delete_session_in(&root, id)?;
             Ok(format!("已删除归档 {id}。"))
         })());
     }
@@ -606,20 +703,31 @@ pub fn command(line: &str, cwd: &Path) -> Option<Result<String>> {
         .strip_prefix("/session show ")
         .or_else(|| line.strip_prefix("/history "))
     {
-        return Some(checked_id(id.trim()).and_then(|dir| markdown(&dir)));
+        return Some((|| {
+            let dir = match sessions_root {
+                Some(r) => checked_id_in(r, id.trim())?,
+                None => checked_id(id.trim())?,
+            };
+            markdown(&dir)
+        })());
     }
     if line == "/export" {
         return Some((|| {
-            let guard = lock_active();
+            let mut guard = lock_active();
             let archive = guard
-                .as_ref()
+                .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("Recording is disabled"))?;
+            ensure_materialized(archive)?;
             let path = archive.dir.join("summary.md");
             private_write(&path, &markdown(&archive.dir)?, false)?;
             Ok(path.display().to_string())
         })());
     }
     None
+}
+
+pub fn command(line: &str, cwd: &Path) -> Option<Result<String>> {
+    command_with_root(line, cwd, None)
 }
 
 #[cfg(test)]
@@ -717,6 +825,11 @@ mod tests {
         .unwrap();
         let mut archive = Archive {
             dir: dir.clone(),
+            id: "1".into(),
+            cwd: PathBuf::from("."),
+            model: "m".into(),
+            started_unix: 1,
+            materialized: true,
             secrets: vec!["sk-secret".into()],
             topic: None,
         };
@@ -811,5 +924,30 @@ mod tests {
         delete_session_in(&root, "200-1").unwrap();
         assert!(!s2.exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_clear_all_command_is_recognized() {
+        let cfg_dir = temp_dir("purge-all");
+        let sessions = cfg_dir.join("sessions");
+        fs::create_dir_all(sessions.join("100-1")).unwrap();
+        fs::create_dir_all(sessions.join("200-1")).unwrap();
+        fs::write(cfg_dir.join("history"), "secret cmd\n").unwrap();
+        fs::write(cfg_dir.join("llama-server.log"), "server log\n").unwrap();
+
+        let res = command_with_root("/history clear all", Path::new("."), Some(&sessions))
+            .expect("recognized")
+            .expect("clear all succeeded");
+        assert!(res.contains("2"));
+        assert!(!sessions.join("100-1").exists());
+        assert!(!sessions.join("200-1").exists());
+
+        // Also test full purge_all_in wiping history and llama-server.log
+        fs::create_dir_all(sessions.join("300-1")).unwrap();
+        let purged = purge_all_in(&cfg_dir).unwrap();
+        assert_eq!(purged, 1);
+        assert!(!cfg_dir.join("history").exists());
+        assert!(!cfg_dir.join("llama-server.log").exists());
+        let _ = fs::remove_dir_all(&cfg_dir);
     }
 }
