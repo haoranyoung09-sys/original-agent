@@ -190,10 +190,23 @@ fn system_prompt(cwd: &Path) -> String {
 
 fn extract_usage(v: &Value) -> OpenAiUsage {
     let u = v.get("usage");
-    let input = u
-        .and_then(|u| u.get("prompt_tokens").or_else(|| u.get("input_tokens")))
+    let cache_read = u
+        .and_then(|u| u.get("prompt_tokens_details"))
+        .and_then(|d| d.get("cached_tokens"))
         .and_then(|x| x.as_i64())
-        .unwrap_or(0) as i32;
+        .map(|n| (n as i32).max(0));
+    let input = if let Some(prompt) = u
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(|x| x.as_i64())
+    {
+        // OpenAI `prompt_tokens` includes `cached_tokens`; subtract cached so `input_tokens`
+        // represents uncached input tokens consistently across all providers.
+        ((prompt as i32) - cache_read.unwrap_or(0)).max(0)
+    } else {
+        u.and_then(|u| u.get("input_tokens"))
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0) as i32
+    };
     let output = u
         .and_then(|u| {
             u.get("completion_tokens")
@@ -201,11 +214,6 @@ fn extract_usage(v: &Value) -> OpenAiUsage {
         })
         .and_then(|x| x.as_i64())
         .unwrap_or(0) as i32;
-    let cache_read = u
-        .and_then(|u| u.get("prompt_tokens_details"))
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(|x| x.as_i64())
-        .map(|n| n as i32);
     OpenAiUsage {
         input_tokens: input,
         output_tokens: output,
@@ -490,6 +498,29 @@ fn parse_tool_arguments(fname: &str, args_raw: &str) -> std::result::Result<Valu
         .map_err(|err| format!("Error: invalid JSON arguments for tool '{fname}': {err}"))
 }
 
+/// Returns true for OpenAI reasoning models that accept the `reasoning_effort` field.
+pub fn supports_reasoning_effort(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("chat") {
+        return false;
+    }
+    ["o1", "o3", "o4", "gpt-5"].iter().any(|prefix| {
+        lower == *prefix
+            || lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
+    })
+}
+
+fn reasoning_effort_value(effort: crate::session::EffortLevel) -> &'static str {
+    match effort {
+        crate::session::EffortLevel::Low => "low",
+        crate::session::EffortLevel::Medium => "medium",
+        crate::session::EffortLevel::High | crate::session::EffortLevel::Max => "high",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn take_turn(
     client: &OpenAiClient,
     model: &str,
@@ -498,6 +529,7 @@ pub async fn take_turn(
     user_text: &str,
     max_tokens: u32,
     context_window: u32,
+    effort: crate::session::EffortLevel,
 ) -> Result<OpenAiUsage> {
     if history.is_empty() {
         history.push(ChatMessage {
@@ -521,8 +553,9 @@ pub async fn take_turn(
         root: Arc::new(cwd.to_path_buf()),
     };
 
+    let use_reasoning_effort = supports_reasoning_effort(model);
     for _round in 0..24 {
-        let body = json!({
+        let mut body = json!({
             "model": model,
             "messages": request_messages(history, context_window),
             "tools": openai_tool_defs(),
@@ -530,6 +563,9 @@ pub async fn take_turn(
             "max_tokens": max_tokens,
             "stream": true,
         });
+        if use_reasoning_effort {
+            body["reasoning_effort"] = Value::String(reasoning_effort_value(effort).to_string());
+        }
 
         let resp = send_with_retry(client, &body).await?;
         let (usage, content, tool_calls, finish_reason) =
@@ -554,9 +590,15 @@ pub async fn take_turn(
 
         if !has_content && !has_tools {
             if finish_reason.as_deref() == Some("length") {
-                eprintln!(
-                    "模型达到 max_tokens={max_tokens} 上限且未生成正文（可能思考过程耗尽输出预算）；可提高 --max-tokens、降低 effort（Shift+Tab），或开启 --show-thinking。"
-                );
+                if use_reasoning_effort {
+                    eprintln!(
+                        "模型达到 max_tokens={max_tokens} 上限且未生成正文（可能思考过程耗尽输出预算）；可提高 --max-tokens、降低 effort（Shift+Tab），或开启 --show-thinking。"
+                    );
+                } else {
+                    eprintln!(
+                        "模型达到 max_tokens={max_tokens} 上限且未生成正文；可提高 --max-tokens 或开启 --show-thinking 检查输出。"
+                    );
+                }
             } else {
                 eprintln!("模型本轮未返回正文或工具调用（已跳过无效空消息以免污染对话历史）。");
             }
@@ -606,7 +648,13 @@ pub async fn take_turn(
                 );
             }
             let result = match parse_tool_arguments(&fname, args_raw) {
-                Ok(args) => dispatch(&fname, &args, cwd),
+                Ok(args) => {
+                    let fname_owned = fname.clone();
+                    let cwd_owned = cwd.to_path_buf();
+                    tokio::task::spawn_blocking(move || dispatch(&fname_owned, &args, &cwd_owned))
+                        .await
+                        .unwrap_or_else(|e| format!("tool join error: {e}"))
+                }
                 Err(err_msg) => err_msg,
             };
             let preview: String = result.chars().take(120).collect();
@@ -688,9 +736,20 @@ mod tests {
             }
         });
         let u = extract_usage(&v);
-        assert_eq!(u.input_tokens, 10);
+        // OpenAI `prompt_tokens` includes `cached_tokens`, so uncached `input_tokens` must be 10 - 4 = 6.
+        assert_eq!(u.input_tokens, 6);
         assert_eq!(u.output_tokens, 3);
         assert_eq!(u.cache_read_tokens, Some(4));
+
+        let mut stats = crate::session::UsageStats::default();
+        stats.record_turn(
+            u.input_tokens,
+            u.output_tokens,
+            u.cache_read_tokens,
+            u.cache_creation_tokens,
+        );
+        assert_eq!(stats.last_context_tokens, 10);
+        assert!((stats.cache_hit_rate().unwrap() - 0.4).abs() < 1e-9);
     }
 
     #[test]
@@ -911,5 +970,17 @@ mod tests {
                 saw_assistant_with_tools = false;
             }
         }
+    }
+
+    #[test]
+    fn reasoning_effort_detection_matches_reasoning_models() {
+        assert!(supports_reasoning_effort("o1-mini"));
+        assert!(supports_reasoning_effort("o3"));
+        assert!(supports_reasoning_effort("o4-mini"));
+        assert!(supports_reasoning_effort("gpt-5"));
+        assert!(supports_reasoning_effort("GPT-5.1"));
+        assert!(!supports_reasoning_effort("gpt-4o"));
+        assert!(!supports_reasoning_effort("deepseek-chat"));
+        assert!(!supports_reasoning_effort("gpt-5-chat-latest"));
     }
 }
