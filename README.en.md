@@ -7,7 +7,7 @@
 
 Explore code, edit files, and run project tests from the terminal. Original is a Rust coding agent with Anthropic and OpenAI-compatible backends, in-process file undo, and local session archives. The interaction draws on [Pi](https://github.com/badlogic/pi-mono).
 
-This source is package version `0.3.14`. `original --version`, `Cargo.toml`, and tag `v0.3.14` use that same number. The published tag `v0.3.11` still points at the earlier README and demo merge, whose package version is `0.3.11`. Leave that tag where it is. The older tag `v0.3.10` still points at package `0.3.9`. The release workflow requires the tag and package version to match, so `v0.3.10` has no prebuilt assets.
+This source is package version `0.4.0`. `original --version`, `Cargo.toml`, and tag `v0.4.0` use that same number. The published tag `v0.3.11` still points at the earlier README and demo merge, whose package version is `0.3.11`. Leave that tag where it is. The older tag `v0.3.10` still points at package `0.3.9`. The release workflow requires the tag and package version to match, so `v0.3.10` has no prebuilt assets.
 
 The two badges read this repository directly without claiming downloads or coverage:
 
@@ -18,7 +18,7 @@ The two badges read this repository directly without claiming downloads or cover
 
 ## Start here
 
-1. [Install](#installation). Use the installer when Rust is not available, or `cargo install --locked --tag v0.3.14` for this source.
+1. [Install](#installation). Use the installer when Rust is not available, or `cargo install --locked --tag v0.4.0` for this source.
 2. Run `original`, then `/login`. The program cannot call a model before login.
 3. An interactive terminal starts full screen. `original --classic` uses the line interface.
 

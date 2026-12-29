@@ -1,6 +1,6 @@
 [package]
 name = "original-agent"
-version = "0.3.14"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Rust terminal coding agent with multi-provider support, project verification, and local session history"
