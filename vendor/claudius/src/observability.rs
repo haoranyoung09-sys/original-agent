@@ -1,4 +1,30 @@
-use biometrics::{Collector, Counter, Moments};
+//! Lightweight zero-dependency no-op telemetry counters for vendored SDK paths.
+
+pub(crate) struct Counter;
+
+impl Counter {
+    pub(crate) const fn new(_name: &'static str) -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    pub(crate) fn click(&self) {}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn count(&self, _n: u64) {}
+}
+
+pub(crate) struct Moments;
+
+impl Moments {
+    pub(crate) const fn new(_name: &'static str) -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    pub(crate) fn add(&self, _value: f64) {}
+}
 
 pub(crate) static CLIENT_REQUESTS: Counter = Counter::new("claudius.client.requests");
 pub(crate) static CLIENT_REQUEST_ERRORS: Counter = Counter::new("claudius.client.request_errors");
@@ -21,24 +47,3 @@ pub(crate) static AGENT_TOOL_CALLS: Counter = Counter::new("claudius.agent.tool_
 pub(crate) static AGENT_TOOL_ERRORS: Counter = Counter::new("claudius.agent.tool_errors");
 pub(crate) static AGENT_TOOL_DURATION: Moments =
     Moments::new("claudius.agent.tool_duration_seconds");
-
-/// Register this crate's biometrics with the provided collector.
-pub fn register_biometrics(collector: &Collector) {
-    collector.register_counter(&CLIENT_REQUESTS);
-    collector.register_counter(&CLIENT_REQUEST_ERRORS);
-    collector.register_counter(&CLIENT_REQUEST_RETRIES);
-    collector.register_moments(&CLIENT_REQUEST_DURATION);
-    collector.register_moments(&CLIENT_RETRY_BACKOFF);
-
-    collector.register_counter(&STREAM_EVENTS);
-    collector.register_counter(&STREAM_ERRORS);
-    collector.register_counter(&STREAM_BYTES);
-    collector.register_moments(&STREAM_TTFB);
-    collector.register_moments(&STREAM_DURATION);
-
-    collector.register_moments(&AGENT_TURN_DURATION);
-    collector.register_counter(&AGENT_TURN_REQUESTS);
-    collector.register_counter(&AGENT_TOOL_CALLS);
-    collector.register_counter(&AGENT_TOOL_ERRORS);
-    collector.register_moments(&AGENT_TOOL_DURATION);
-}

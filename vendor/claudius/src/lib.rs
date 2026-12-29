@@ -6,8 +6,6 @@
 //! Anthropic's Claude AI models, including support for streaming responses, tool use,
 //! and agent-based interactions.
 
-pub mod chat;
-
 mod accumulating_stream;
 mod agent;
 mod backoff;
@@ -17,8 +15,6 @@ mod client_logger;
 mod error;
 mod json_schema;
 mod observability;
-mod prompt;
-mod pty;
 mod render;
 mod sse;
 mod types;
@@ -28,17 +24,10 @@ pub use agent::{
     Agent, Budget, FileSystem, IntermediateToolResult, Mount, MountHierarchy, Permissions,
     TokenKind, Tool, ToolCallback, ToolResult, ToolSearchFileSystem, TurnOutcome, TurnStep,
 };
-pub use chat::ThinkingMode;
 pub use client::{Anthropic, LoggingStream};
 pub use client_logger::ClientLogger;
 pub use error::{Error, Result};
 pub use json_schema::JsonSchema;
-pub use observability::register_biometrics;
-pub use prompt::{
-    PromptTestConfig, PromptTestResult, assert_contains, assert_max_length, assert_min_length,
-    assert_not_contains, assert_test_passed, test_prompt,
-};
-pub use pty::{BashPtyConfig, BashPtyResult, BashPtySession};
 pub use render::{AgentStreamContext, OperatorLine, PlainTextRenderer, Renderer, StreamContext};
 pub use sse::{SseEvent, parse_message_stream_event, process_message_stream_sse, process_sse};
 pub use types::*;
