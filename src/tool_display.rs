@@ -16,25 +16,56 @@ fn safe(text: &str) -> String {
         .collect()
 }
 pub fn start(id: &str, name: &str, args: &serde_json::Value) {
-    if !tools_enabled() {
-        return;
-    }
     let detail = args
         .get("command")
         .or_else(|| args.get("path"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let title = safe(&format!("{name} {detail}"));
-    println!("▶ {title}");
+    let title = safe(&format!("{name} {detail}")).trim().to_string();
+    let osc_label: String = title
+        .chars()
+        .map(|ch| {
+            if ch == ';' || ch == '\x07' || ch == '\x1b' || ch.is_control() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .take(48)
+        .collect();
+    crate::ui::emit_host_osc(&format!("active_tool={osc_label}"));
+    if tools_enabled() {
+        println!("▶ {title}");
+    }
     runs()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id.into(), (title, Instant::now()));
 }
 pub fn finish(id: &str, success: bool) {
-    if let Some((title, start)) = runs().lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
+    let remaining = {
+        let mut guard = runs().lock().unwrap_or_else(|e| e.into_inner());
+        let popped = guard.remove(id);
+        let next = guard.values().next().map(|(t, _)| t.clone());
+        (popped, next)
+    };
+    if let Some((title, start)) = remaining.0 {
         status(&title, success, start.elapsed().as_secs_f64());
     }
+    let label: String = remaining
+        .1
+        .unwrap_or_default()
+        .chars()
+        .map(|ch| {
+            if ch == ';' || ch == '\x07' || ch == '\x1b' || ch.is_control() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .take(48)
+        .collect();
+    crate::ui::emit_host_osc(&format!("active_tool={label}"));
 }
 pub fn status(title: &str, success: bool, seconds: f64) {
     if !tools_enabled() {

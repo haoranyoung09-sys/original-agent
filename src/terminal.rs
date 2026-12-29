@@ -81,6 +81,7 @@ struct HostStatus {
     theme: Theme,
     api_style: String,
     busy_since: Option<std::time::Instant>,
+    active_tool: String,
     modal: bool,
 }
 
@@ -104,6 +105,7 @@ impl HostStatus {
                 theme: cfg.theme,
                 api_style: cfg.api_style.as_str().to_string(),
                 busy_since: None,
+                active_tool: String::new(),
                 modal: false,
             },
             Err(_) => Self {
@@ -117,6 +119,7 @@ impl HostStatus {
                 theme: Theme::None,
                 api_style: "anthropic".into(),
                 busy_since: None,
+                active_tool: String::new(),
                 modal: false,
             },
         }
@@ -155,8 +158,10 @@ impl HostStatus {
                         }
                     } else {
                         self.busy_since = None;
+                        self.active_tool.clear();
                     }
                 }
+                "active_tool" => self.active_tool = v.to_string(),
                 "modal" => self.modal = v == "1" || v == "true",
                 _ => {}
             }
@@ -171,6 +176,7 @@ impl HostStatus {
             || self.theme != prev.theme
             || self.api_style != prev.api_style
             || self.busy_since.is_some() != prev_busy
+            || self.active_tool != prev.active_tool
             || self.modal != prev.modal
     }
 }
@@ -461,7 +467,7 @@ fn draw_sidebar(
         );
     }
     let hints = [
-        "Click: open session",
+        "Click: resume session",
         "F2: settings · F10: exit",
         "Wheel/PgUp: scroll",
         "Shift+Drag: select text",
@@ -654,11 +660,16 @@ fn draw_status_bar(
         let ms = since.elapsed().as_millis();
         let frame = SPINNER[((ms / 120) as usize) % SPINNER.len()];
         let secs = since.elapsed().as_secs();
+        let busy_label = if status.active_tool.is_empty() {
+            format!(" {frame} 生成中 {secs}s ")
+        } else {
+            format!(" {frame} 生成中 {secs}s · {} ", status.active_tool)
+        };
         let _ = emit_status_badge(
             out,
             &mut used,
             max_cols,
-            &format!(" {frame} 生成中 {secs}s "),
+            &busy_label,
             BadgeStyle {
                 styled,
                 bar_bg,
@@ -887,16 +898,29 @@ pub fn run(root: &Path) -> Result<()> {
     });
 
     // Background thread for session archive listing so drawing never blocks on disk I/O.
+    // Skips reading individual metadata.json files whenever the sessions directory stamp is unchanged.
     let (listing_tx, listing_rx) = mpsc::channel::<Vec<crate::archive::SessionEntry>>();
     let root_bg = root.to_path_buf();
     std::thread::spawn(move || {
+        let sessions_dir = crate::config::Config::config_dir()
+            .ok()
+            .map(|d| d.join("sessions"));
+        let mut last_stamp: Option<(Option<std::time::SystemTime>, usize)> = None;
         let mut last: Option<Vec<crate::archive::SessionEntry>> = None;
         loop {
-            let next = crate::archive::list_entries(&root_bg).unwrap_or_default();
-            if last.as_ref() != Some(&next) {
-                last = Some(next.clone());
-                if listing_tx.send(next).is_err() {
-                    break;
+            let cur_stamp = sessions_dir.as_ref().and_then(|dir| {
+                let meta = std::fs::metadata(dir).ok()?;
+                let count = std::fs::read_dir(dir).ok()?.count();
+                Some((meta.modified().ok(), count))
+            });
+            if last_stamp != cur_stamp || last.is_none() {
+                last_stamp = cur_stamp;
+                let next = crate::archive::list_entries(&root_bg).unwrap_or_default();
+                if last.as_ref() != Some(&next) {
+                    last = Some(next.clone());
+                    if listing_tx.send(next).is_err() {
+                        break;
+                    }
                 }
             }
             std::thread::sleep(Duration::from_secs(3));
@@ -1032,7 +1056,9 @@ pub fn run(root: &Path) -> Result<()> {
                 }
                 out.write_all(b"\x1b[?2026l")?;
                 out.flush()?;
-                prev_screen = Some(parser.screen().clone());
+                if pty_changed {
+                    prev_screen = Some(parser.screen().clone());
+                }
                 full_redraw = false;
                 dirty = false;
                 last_draw = std::time::Instant::now();
@@ -1149,7 +1175,7 @@ pub fn run(root: &Path) -> Result<()> {
                                     parser.set_scrollback(0);
                                     chrome_dirty = true;
                                 }
-                                let cmd = format!("\x15/history {}\r", entry.id);
+                                let cmd = format!("\x15/resume {}\r", entry.id);
                                 writer.write_all(cmd.as_bytes())?;
                                 writer.flush()?;
                                 dirty = true;
@@ -1327,5 +1353,14 @@ mod tests {
         assert_eq!(char_display_width('é'), 1);
         assert_eq!(char_display_width('→'), 1);
         assert_eq!(char_display_width('中'), 2);
+    }
+
+    #[test]
+    fn host_status_tracks_active_tool_via_osc() {
+        let mut status = HostStatus::from_config();
+        assert!(status.apply_osc("active_tool=read src/main.rs"));
+        assert_eq!(status.active_tool, "read src/main.rs");
+        assert!(status.apply_osc("active_tool="));
+        assert!(status.active_tool.is_empty());
     }
 }

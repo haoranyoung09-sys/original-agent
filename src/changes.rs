@@ -114,9 +114,52 @@ pub fn undo(all: bool) -> Result<String> {
 }
 /// Fingerprint dirty files only, including files already dirty before this turn.
 pub type DirtyFiles = std::collections::BTreeMap<PathBuf, Option<u64>>;
-pub fn dirty_files(root: &std::path::Path) -> Option<DirtyFiles> {
+
+type DirtyHashCache = Mutex<std::collections::HashMap<PathBuf, (std::time::SystemTime, u64, u64)>>;
+
+static DIRTY_HASH_CACHE: OnceLock<DirtyHashCache> = OnceLock::new();
+
+fn cached_file_digest(path: &PathBuf, meta: &fs::Metadata) -> Option<u64> {
     use std::hash::Hasher;
     use std::io::Read;
+
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    if let Some(mt) = mtime {
+        let cache = DIRTY_HASH_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(&(cached_mt, cached_len, digest)) = guard.get(path) {
+                if cached_mt == mt && cached_len == len {
+                    return Some(digest);
+                }
+            }
+        }
+    }
+
+    let mut reader = std::fs::File::open(path).ok()?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut buf = [0; 32768];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hash.write(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+    let digest = hash.finish();
+    if let Some(mt) = mtime {
+        let cache = DIRTY_HASH_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 4096 {
+                guard.clear();
+            }
+            guard.insert(path.clone(), (mt, len, digest));
+        }
+    }
+    Some(digest)
+}
+
+pub fn dirty_files(root: &std::path::Path) -> Option<DirtyFiles> {
     let clean_root = crate::security::strip_verbatim_prefix(root);
     let mut cmd = std::process::Command::new("git");
     crate::security::scrub_subprocess_env(&mut cmd);
@@ -143,30 +186,7 @@ pub fn dirty_files(root: &std::path::Path) -> Option<DirtyFiles> {
         };
         let path = root.join(rel);
         let digest = match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() => {
-                let Ok(mut reader) = std::fs::File::open(&path) else {
-                    files.insert(path, None);
-                    continue;
-                };
-                let mut hash = std::collections::hash_map::DefaultHasher::new();
-                let mut buf = [0; 32768];
-                let mut ok = true;
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => hash.write(&buf[..n]),
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    Some(hash.finish())
-                } else {
-                    None
-                }
-            }
+            Ok(meta) if meta.is_file() => cached_file_digest(&path, &meta),
             _ => None,
         };
         files.insert(path, digest);
@@ -197,6 +217,162 @@ pub fn paths_since(revision: usize) -> std::collections::BTreeSet<PathBuf> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Remove(&'a str),
+    Add(&'a str),
+}
+
+fn format_unified_hunks(old_lines: &[&str], new_lines: &[&str], context: usize) -> String {
+    if old_lines == new_lines {
+        return String::new();
+    }
+    // Bound LCS matrix size for huge files to stay fast and memory-safe.
+    let ops: Vec<DiffOp<'_>> = if old_lines.len().saturating_mul(new_lines.len()) <= 4_000_000 {
+        let m = old_lines.len();
+        let n = new_lines.len();
+        // Trim common prefix and suffix before allocating the DP table.
+        let mut prefix = 0usize;
+        while prefix < m && prefix < n && old_lines[prefix] == new_lines[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < (m - prefix)
+            && suffix < (n - prefix)
+            && old_lines[m - 1 - suffix] == new_lines[n - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let mid_old = &old_lines[prefix..m - suffix];
+        let mid_new = &new_lines[prefix..n - suffix];
+        let om = mid_old.len();
+        let nn = mid_new.len();
+        let mut result = Vec::with_capacity(m + n);
+        for line in &old_lines[..prefix] {
+            result.push(DiffOp::Equal(line));
+        }
+        if om.saturating_mul(nn) <= 1_000_000 {
+            let cols = nn + 1;
+            let mut dp = vec![0u32; (om + 1) * cols];
+            for i in (0..om).rev() {
+                for j in (0..nn).rev() {
+                    dp[i * cols + j] = if mid_old[i] == mid_new[j] {
+                        dp[(i + 1) * cols + j + 1] + 1
+                    } else {
+                        dp[(i + 1) * cols + j].max(dp[i * cols + j + 1])
+                    };
+                }
+            }
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < om && j < nn {
+                if mid_old[i] == mid_new[j] {
+                    result.push(DiffOp::Equal(mid_old[i]));
+                    i += 1;
+                    j += 1;
+                } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
+                    result.push(DiffOp::Remove(mid_old[i]));
+                    i += 1;
+                } else {
+                    result.push(DiffOp::Add(mid_new[j]));
+                    j += 1;
+                }
+            }
+            while i < om {
+                result.push(DiffOp::Remove(mid_old[i]));
+                i += 1;
+            }
+            while j < nn {
+                result.push(DiffOp::Add(mid_new[j]));
+                j += 1;
+            }
+        } else {
+            for line in mid_old {
+                result.push(DiffOp::Remove(line));
+            }
+            for line in mid_new {
+                result.push(DiffOp::Add(line));
+            }
+        }
+        for line in &old_lines[m - suffix..] {
+            result.push(DiffOp::Equal(line));
+        }
+        result
+    } else {
+        let mut fallback = Vec::with_capacity(old_lines.len() + new_lines.len());
+        for line in old_lines {
+            fallback.push(DiffOp::Remove(line));
+        }
+        for line in new_lines {
+            fallback.push(DiffOp::Add(line));
+        }
+        fallback
+    };
+
+    let mut out = String::new();
+    let changed: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| (!matches!(op, DiffOp::Equal(_))).then_some(idx))
+        .collect();
+    if changed.is_empty() {
+        return out;
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in changed {
+        let start = idx.saturating_sub(context);
+        let end = (idx + context + 1).min(ops.len());
+        if let Some(last) = ranges.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        ranges.push((start, end));
+    }
+
+    for (start, end) in ranges {
+        let old_before = ops[..start]
+            .iter()
+            .filter(|op| !matches!(op, DiffOp::Add(_)))
+            .count();
+        let new_before = ops[..start]
+            .iter()
+            .filter(|op| !matches!(op, DiffOp::Remove(_)))
+            .count();
+        let old_count = ops[start..end]
+            .iter()
+            .filter(|op| !matches!(op, DiffOp::Add(_)))
+            .count();
+        let new_count = ops[start..end]
+            .iter()
+            .filter(|op| !matches!(op, DiffOp::Remove(_)))
+            .count();
+        let old_start = if old_count == 0 {
+            old_before
+        } else {
+            old_before + 1
+        };
+        let new_start = if new_count == 0 {
+            new_before
+        } else {
+            new_before + 1
+        };
+        out.push_str(&format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+        ));
+        for op in &ops[start..end] {
+            match op {
+                DiffOp::Equal(line) => out.push_str(&format!(" {line}\n")),
+                DiffOp::Remove(line) => out.push_str(&format!("-{line}\n")),
+                DiffOp::Add(line) => out.push_str(&format!("+{line}\n")),
+            }
+        }
+    }
+    out
+}
+
 fn format_change_diff(c: &Change) -> String {
     let mut out = String::new();
     let path_str = crate::security::sanitize_terminal_text(&c.path.display().to_string());
@@ -212,17 +388,10 @@ fn format_change_diff(c: &Change) -> String {
     }
     let old = crate::security::sanitize_terminal_text(&String::from_utf8_lossy(before_bytes));
     let new = crate::security::sanitize_terminal_text(&String::from_utf8_lossy(&c.after));
-    out.push_str(&format!(
-        "--- {path_str}\n+++ {path_str}\n@@ -1,{} +1,{} @@\n",
-        old.lines().count(),
-        new.lines().count()
-    ));
-    for line in old.lines() {
-        out.push_str(&format!("-{line}\n"));
-    }
-    for line in new.lines() {
-        out.push_str(&format!("+{line}\n"));
-    }
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    out.push_str(&format!("--- {path_str}\n+++ {path_str}\n"));
+    out.push_str(&format_unified_hunks(&old_lines, &new_lines, 3));
     out
 }
 
@@ -312,6 +481,31 @@ mod tests {
         assert!(
             !rendered_evil.contains("\x1b]7700"),
             "diff must sanitize OSC escape sequences: {rendered_evil:?}"
+        );
+    }
+
+    #[test]
+    fn unified_diff_emits_context_hunks_instead_of_full_file_dump() {
+        let old: String = (1..=20).map(|i| format!("line {i}\n")).collect();
+        let new = old.replace("line 10\n", "line TEN\n");
+        let change = Change {
+            path: PathBuf::from("demo.txt"),
+            before: Some(old.into_bytes()),
+            after: new.into_bytes(),
+        };
+        let rendered = format_change_diff(&change);
+        assert!(rendered.contains("@@ -7,7 +7,7 @@"), "got:\n{rendered}");
+        assert!(rendered.contains(" line 7\n"));
+        assert!(rendered.contains("-line 10\n"));
+        assert!(rendered.contains("+line TEN\n"));
+        assert!(rendered.contains(" line 13\n"));
+        assert!(
+            !rendered.contains("line 1\n"),
+            "unchanged distant lines should be omitted:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("line 20\n"),
+            "unchanged distant lines should be omitted:\n{rendered}"
         );
     }
 }

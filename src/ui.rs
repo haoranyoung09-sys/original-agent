@@ -312,8 +312,13 @@ pub fn print_status_full(session: &SessionState, cfg: &Config, cwd: &std::path::
         c(
             LABEL,
             &format!(
-                "thinking {} · shell {} · theme {}",
+                "thinking {} · tools {} · shell {} · theme {}",
                 if crate::tool_display::thinking_enabled() {
+                    "on"
+                } else {
+                    "off"
+                },
+                if crate::tool_display::tools_enabled() {
                     "on"
                 } else {
                     "off"
@@ -366,6 +371,7 @@ pub fn print_help_panel() {
 /model [name]     交互选择模型或直接切换
 /settings         交互式调整思考强度、思考显示、Shell 权限与自动验证（F2）
 /thinking [on|off] 运行时开启/关闭思考过程显示（F3 或点击底栏 THINK）
+/tools [on|off]   运行时开启/关闭工具调用日志显示
 /shell [on|off]   本会话开启/关闭免确认 Shell 权限（F4 或点击底栏 SHELL）
 /theme [dark|light|none] 切换面板配色主题
 /resume [ID]      恢复最近一次或指定 ID 的历史会话继续对话
