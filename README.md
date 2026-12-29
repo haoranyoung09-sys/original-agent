@@ -9,12 +9,12 @@
 
 当前源码的包版本是 `0.3.14`。`original --version`、`Cargo.toml` 与标签 `v0.3.14` 使用同一个版本号。已发布的标签 `v0.3.11` 仍指向当时的 README 与演示合并，包版本是 `0.3.11`，不要移动它。更早的标签 `v0.3.10` 仍指向包版本 `0.3.9`，发布流程要求两者一致，所以该标签没有预编译附件。
 
-四枚徽章都指向本仓库的真实数据，没有下载量或覆盖率：
+两枚徽章读取本仓库的真实数据，没有下载量或覆盖率：
 
-- **Rust 1.100.0 stable** 使用 Rust 标志，文字是工具链版本。`Cargo.toml` 没有 `rust-version`，仓库也没有声明 MSRV。`1.100.0` 是 2026-11-12 由 `rustup` 解析到的 stable；CI 与 Release 工作流安装的是浮动通道 `dtolnay/rust-toolchain@stable`，不是最低支持版本。
-- **CI** 读取 `main` 分支上 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 最近一次的实际结果。
-- **release** 读取 GitHub 最新已发布的 Release。编写本文时是 `v0.3.11`，该 Release 已有四个平台的附件。源码包版本 `0.3.12` 的附件要等标签 `v0.3.12` 的 Release 工作流上传成功后，才会变成这个徽章显示的版本。
+- **release** 读取 GitHub 最新已发布的 Release。发布工作流覆盖 Windows（x64 / ARM64）、Linux（x64 / ARM64）和 macOS（Intel / Apple Silicon）。
 - **license** 读取仓库许可证，当前是 [MIT](LICENSE)。
+
+`Cargo.toml` 声明的 MSRV 为 `rust-version = "1.85"`；CI 与 Release 工作流安装浮动通道 `dtolnay/rust-toolchain@stable`。
 
 ## 先看这里
 
@@ -203,20 +203,22 @@ original --show-thinking
 | `/model`、`/model <name>` | 交互选择当前服务商常用模型或直接切换；已知 ID 套用对照表 |
 | `/settings`、`/setting`、`/config` / `F2` | 交互式调整思考强度、思考显示、本会话 Shell 权限、自动验证与面板主题 |
 | `/thinking [on\|off]` / `F3` | 运行时开启/关闭思考过程显示（也可点击底栏 `THINK`） |
+| `/tools [on\|off]` | 运行时开启/关闭工具调用日志显示（全屏底栏始终显示进行中的工具名） |
 | `/shell [on\|off]` / `F4` | 本会话开启/关闭免确认 Shell 权限（开启需二次确认，不写入配置；也可点击底栏 `SHELL`） |
 | `/theme [none\|dark\|light]` | 切换全屏侧栏与底栏配色主题 |
-| `/resume`、`/resume <ID>` | 恢复当前项目最近一次或指定 ID 的历史会话继续对话 |
+| `/resume`、`/resume <ID>` | 恢复当前项目最近一次或指定 ID 的历史会话继续对话（右侧栏点击即可恢复） |
 | `/status` | 模型、用量、费用估算与运行时开关 |
 | `/usage` | 当前会话 token 计数 |
+| `/privacy`、`/privacy purge` | 查看安全与隐私状态，或一键擦除全部本地会话、命令历史与推理日志 |
 | Shift+Tab | 在 low、medium、high、max 之间循环并保存 |
-| `Ctrl+C` | 请求进行中时中断本轮调用并回滚未完成消息，返回输入提示符 |
-| `/history`、`/history ID` | 列出当前工作区归档或查看一条记录 |
+| `Ctrl+C` | 请求进行中时中断本轮调用并终止子进程树，回滚未完成消息 |
+| `/history`、`/history ID`、`/history clear [all]` | 列出、查看或清理工作区归档 |
 | `/sessions`、`/session show <id>` | 紧凑列表，或查看指定归档 |
 | `/export` | 把当前归档写成同目录 `summary.md` |
-| `/diff` | 查看当前进程里文件工具的全文替换 diff（支持终端着色） |
+| `/diff` | 查看当前进程里文件工具的 3 行上下文 Unified Diff（支持终端着色） |
 | `/undo`、`/undo all` | 回退最近一批或全部已记录的文件工具修改 |
 | `/clear` | 清除当前对话；保留累计用量 |
-| `/help`、`/?`、`/exit`、`/quit` | 帮助、退出（输入 `/` 支持 Tab 补全与灰色提示） |
+| `/help`、`/?`、`/exit`、`/quit` | 帮助、退出（支持 `/` 命令及参数补全、`@路径` 补全与行尾 `\` 多行续行） |
 
 Shift+Tab 和 `/settings` 保存的是 low、medium、high、max 这四个名字。`❯` 提示符会按思考强度显示对应颜色（白、绿、紫、红），全屏底栏以对应色块高亮展示。启动时若工作区根目录存在 `ORIGINAL.md` 或 `AGENTS.md`，会自动附加为项目指令（上限 8KB）。Anthropic 请求会带上 adaptive thinking 配置，并把该档位写入 `output_config.effort`。OpenAI 兼容请求不发送 `reasoning_effort`，本地档位不会改变那份请求。设置非空的 `NO_COLOR` 会关闭主界面的 ANSI 颜色；空值与未设置相同。工具状态行只要变量存在就关闭颜色。
 
@@ -259,7 +261,7 @@ DeepSeek 使用峰值费率估算，非高峰大约减半。缓存折扣可能�
 
 ## 改动回退
 
-- `/diff` 显示当前进程记录的全文替换 diff，不是最小上下文 diff。
+- `/diff` 显示当前进程记录的 3 行上下文 Unified Diff（超大文件回退为行级 diff）。
 - `/undo` 和 `/undo all` 只回退文件工具记录。文件已被其他程序改过时拒绝回退。
 - 撤销快照只在内存里，退出即丢失。不覆盖 shell 或官方 CLI 改过的文件。
 - 批量写失败会尝试恢复，恢复失败会报告，不保证断电原子性。撤销遇到中途 I/O 错误可能部分完成。

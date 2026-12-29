@@ -9,12 +9,12 @@ Explore code, edit files, and run project tests from the terminal. Original is a
 
 This source is package version `0.3.14`. `original --version`, `Cargo.toml`, and tag `v0.3.14` use that same number. The published tag `v0.3.11` still points at the earlier README and demo merge, whose package version is `0.3.11`. Leave that tag where it is. The older tag `v0.3.10` still points at package `0.3.9`. The release workflow requires the tag and package version to match, so `v0.3.10` has no prebuilt assets.
 
-The four badges read this repository. They do not claim downloads or coverage:
+The two badges read this repository directly without claiming downloads or coverage:
 
-- **Rust 1.100.0 stable** is the Rust logo plus the toolchain text. `Cargo.toml` has no `rust-version`, and the repository declares no MSRV. `1.100.0` is the stable toolchain `rustup` resolved on 2026-11-12. CI and the release workflow install the floating channel `dtolnay/rust-toolchain@stable`; that channel is not a minimum supported version.
-- **CI** is the latest result of [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on `main`.
-- **release** is the newest GitHub Release. When this page was written, that release was `v0.3.11`, and it already has the four platform assets. Assets for package `0.3.12` appear in the badge only after the `v0.3.12` release workflow uploads them.
+- **release** is the newest GitHub Release. The release workflow builds Windows (x64 / ARM64), Linux (x64 / ARM64), and macOS (Intel / Apple Silicon).
 - **license** is the repository license, currently [MIT](LICENSE).
+
+`Cargo.toml` declares `rust-version = "1.85"`; CI and release workflows install the floating channel `dtolnay/rust-toolchain@stable`.
 
 ## Start here
 
@@ -199,20 +199,22 @@ original --show-thinking
 | `/model`, `/model <name>` | Interactively pick a provider model or switch directly and apply a known catalog entry |
 | `/settings`, `/setting`, `/config` / `F2` | Interactively configure effort, thinking display, session shell access, auto-verify, and panel theme |
 | `/thinking [on\|off]` / `F3` | Toggle displaying model thinking at runtime (or click `THINK` on the bottom bar) |
+| `/tools [on\|off]` | Toggle displaying tool call logs at runtime (the fullscreen status bar always shows the active tool) |
 | `/shell [on\|off]` / `F4` | Enable or disable unprompted shell commands for this session (enabling asks confirmation; not persisted; or click `SHELL`) |
 | `/theme [none\|dark\|light]` | Switch full-screen sidebar/status-bar panel theme |
-| `/resume`, `/resume <ID>` | Restore the most recent or specified workspace session archive into the current conversation |
+| `/resume`, `/resume <ID>` | Restore the most recent or specified workspace session archive (sidebar clicks resume directly) |
 | `/status` | Model, usage, cost estimate, and runtime toggles |
 | `/usage` | Token counters for this session |
+| `/privacy`, `/privacy purge` | Inspect privacy/security status, or wipe all local archives, history, and inference logs |
 | Shift+Tab | Cycle and save low, medium, high, max |
-| `Ctrl+C` | Cancel an in-flight model turn and roll back incomplete turn messages |
-| `/history`, `/history ID` | List archives for this workspace, or open one |
+| `Ctrl+C` | Cancel an in-flight turn, terminate active subprocess trees, and roll back incomplete messages |
+| `/history`, `/history ID`, `/history clear [all]` | List, inspect, or clear workspace archives |
 | `/sessions`, `/session show <id>` | Compact list, or open one archive |
 | `/export` | Write `summary.md` beside the current archive |
-| `/diff` | Show full-file diffs recorded by file tools (colorized in TTY) |
+| `/diff` | Show 3-line context unified diffs recorded by file tools (colorized in TTY) |
 | `/undo`, `/undo all` | Undo the latest recorded batch, or every recorded batch |
 | `/clear` | Clear the conversation and keep cumulative usage |
-| `/help`, `/?`, `/exit`, `/quit` | Help and exit (typing `/` supports Tab completion and gray hints) |
+| `/help`, `/?`, `/exit`, `/quit` | Help and exit (`/` command/arg completion, `@path` completion, trailing `\` multiline input) |
 
 Shift+Tab and `/settings` store the names low, medium, high, and max. The `❯` prompt changes color (white, green, magenta, or red) to match the active effort, and the full-screen bottom bar displays a matching color badge. If `ORIGINAL.md` or `AGENTS.md` exists at the workspace root, up to 8KB is appended to the system prompt as project instructions. Anthropic requests include adaptive thinking configuration and send the level as `output_config.effort`. OpenAI-compatible requests do not send `reasoning_effort`, so the local level does not change that request body. A non-empty `NO_COLOR` disables ANSI color in the main interface. An empty value does not. Tool status turns color off whenever the variable is set.
 
@@ -248,7 +250,7 @@ DeepSeek estimates use peak rates. Off-peak rates are about half. Cache discount
 
 ## Undo and archives
 
-`/diff` shows full-file replacement diffs recorded in this process, not minimal unified diffs. `/undo` and `/undo all` restore file-tool snapshots only and refuse a file that changed outside those tools. Snapshots live in memory and disappear on exit. They do not cover shell or official CLI edits. A failed batch write attempts rollback and reports a failed rollback. It is not a crash-safe transaction. An I/O error during undo can stop midway.
+`/diff` shows 3-line context unified diffs recorded in this process (falling back to line-level output for very large files). `/undo` and `/undo all` restore file-tool snapshots only and refuse a file that changed outside those tools. Snapshots live in memory and disappear on exit. They do not cover shell or official CLI edits. A failed batch write attempts rollback and reports a failed rollback. It is not a crash-safe transaction. An I/O error during undo can stop midway.
 
 Archives default to `~/.original-agent/sessions/<timestamp-id>/` with `metadata.json` and `events.jsonl`. The first substantial user message contributes its first sentence, shortened to the sidebar width, as `topic`. Later messages do not replace it. `/history` and the full-screen sidebar show that topic. Older archives fall back to the first user message, then to `未命名会话` when none exists. `/sessions` lists records whose saved cwd equals the current workspace. `/export` writes `summary.md`. `original --no-record` disables the archive for this run. Official CLI handoff does not archive.
 

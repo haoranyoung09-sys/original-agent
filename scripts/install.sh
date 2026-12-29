@@ -22,6 +22,7 @@ fi
 
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64) asset=original-linux-x86_64 ;;
+  Linux/aarch64|Linux/arm64) asset=original-linux-aarch64 ;;
   Darwin/arm64) asset=original-macos-aarch64 ;;
   Darwin/x86_64) asset=original-macos-x86_64 ;;
   *) echo 'Unsupported platform or architecture' >&2; exit 1 ;;

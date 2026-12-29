@@ -13,15 +13,27 @@ jobs:
           - os: windows-latest
             asset: original-windows-x86_64.exe
             binary: original.exe
+            target: ''
+          - os: windows-latest
+            asset: original-windows-arm64.exe
+            binary: original.exe
+            target: aarch64-pc-windows-msvc
           - os: ubuntu-22.04
             asset: original-linux-x86_64
             binary: original
+            target: ''
+          - os: ubuntu-24.04-arm
+            asset: original-linux-aarch64
+            binary: original
+            target: ''
           - os: macos-15-intel
             asset: original-macos-x86_64
             binary: original
+            target: ''
           - os: macos-15
             asset: original-macos-aarch64
             binary: original
+            target: ''
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +41,8 @@ jobs:
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - name: Check tag matches package version
         shell: python
         run: |
@@ -36,13 +50,23 @@ jobs:
           with open('Cargo.toml', 'rb') as f:
               version = tomllib.load(f)['package']['version']
           assert os.environ['GITHUB_REF_NAME'] == 'v' + version
-      - run: cargo test --locked
-      - run: cargo build --locked --release
+      - name: Run tests
+        if: matrix.target == ''
+        run: cargo test --locked
+      - name: Build release binary
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --locked --release --target "${{ matrix.target }}"
+          else
+            cargo build --locked --release
+          fi
       - name: Package and hash
         shell: python
         env:
           ASSET: ${{ matrix.asset }}
           BINARY: ${{ matrix.binary }}
+          TARGET: ${{ matrix.target }}
         run: |
           import hashlib, os, pathlib, shutil
           out = pathlib.Path('dist')
@@ -51,7 +75,9 @@ jobs:
               shutil.rmtree(out)
           out.mkdir(parents=True, exist_ok=True)
           name = os.environ['ASSET']
-          shutil.copyfile('target/release/' + os.environ['BINARY'], out / name)
+          target = os.environ['TARGET']
+          src = pathlib.Path('target') / target / 'release' / os.environ['BINARY'] if target else pathlib.Path('target/release') / os.environ['BINARY']
+          shutil.copyfile(src, out / name)
           digest = hashlib.sha256((out / name).read_bytes()).hexdigest()
           (out / (name + '.sha256')).write_text(digest + '  ' + name + '\n', encoding='utf-8')
       - uses: actions/upload-artifact@v4
@@ -63,11 +89,18 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        continue-on-error: true
+        with:
+          subject-path: 'dist/original-*'
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*

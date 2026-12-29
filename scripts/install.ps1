@@ -50,9 +50,11 @@ if (-not $NoPathUpdate -and $env:ORIGINAL_INSTALL_NO_PATH -eq "1") {
 
 $Arch = [string]$env:PROCESSOR_ARCHITEW6432
 if ([string]::IsNullOrWhiteSpace($Arch)) { $Arch = [string]$env:PROCESSOR_ARCHITECTURE }
-if ($Arch -ne "AMD64") { throw "Only Windows x64 releases are available" }
-
-$Asset = "original-windows-x86_64.exe"
+switch ($Arch) {
+    "AMD64" { $Asset = "original-windows-x86_64.exe" }
+    "ARM64" { $Asset = "original-windows-arm64.exe" }
+    default { throw "Unsupported Windows architecture: $Arch (supported: AMD64, ARM64)" }
+}
 
 if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
     if ($Version -eq "latest") {
