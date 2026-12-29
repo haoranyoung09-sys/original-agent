@@ -5,14 +5,7 @@
 
 **简体中文** · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-在终端里用自然语言查代码、改文件、运行项目测试。Original 以 Rust 构建，支持 Anthropic 和 OpenAI 兼容 API，内置改动回退和本地会话归档。交互设计参考 [Pi](https://github.com/badlogic/pi-mono)。
-
 当前源码的包版本是 `0.4.0`。`original --version`、`Cargo.toml` 与标签 `v0.4.0` 使用同一个版本号。已发布的标签 `v0.3.11` 仍指向当时的 README 与演示合并，包版本是 `0.3.11`，不要移动它。更早的标签 `v0.3.10` 仍指向包版本 `0.3.9`，发布流程要求两者一致，所以该标签没有预编译附件。
-
-两枚徽章读取本仓库的真实数据，没有下载量或覆盖率：
-
-- **release** 读取 GitHub 最新已发布的 Release。发布工作流覆盖 Windows（x64 / ARM64）、Linux（x64 / ARM64）和 macOS（Intel / Apple Silicon）。
-- **license** 读取仓库许可证，当前是 [MIT](LICENSE)。
 
 `Cargo.toml` 声明的 MSRV 为 `rust-version = "1.85"`；CI 与 Release 工作流安装浮动通道 `dtolnay/rust-toolchain@stable`。
 
