@@ -345,6 +345,30 @@ mod tests {
     }
 
     #[test]
+    fn rejects_ssrf_metadata_and_unspecified_ip_endpoints() {
+        for forbidden in [
+            "https://169.254.169.254/latest/meta-data",
+            "https://169.254.170.2/v2/credentials",
+            "https://100.100.100.200/latest/meta-data",
+            "https://0.0.0.0:8443/v1",
+            "http://0.0.0.0:8080/v1",
+            "https://[::]/v1",
+            "https://[fe80::1]/v1",
+            "https://[fd00:ec2::254]/latest",
+            "https://[::ffff:169.254.169.254]/v1",
+        ] {
+            let c = Config {
+                base_url: forbidden.into(),
+                ..Config::default()
+            };
+            assert!(
+                c.validate().is_err(),
+                "SSRF metadata/unspecified endpoint should be rejected: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
     fn persist_roundtrip_without_home_side_effects() {
         let n = SystemTime::now()
             .duration_since(UNIX_EPOCH)

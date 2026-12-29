@@ -807,4 +807,24 @@ mod tests {
         assert!(!is_sensitive_file_path(Path::new("src/main.rs")));
         assert!(!is_sensitive_file_path(Path::new("config.json")));
     }
+
+    #[test]
+    fn sensitive_file_detection_blocks_cloud_native_and_git_configs() {
+        assert!(is_sensitive_file_path(Path::new(".git/config")));
+        assert!(is_sensitive_file_path(Path::new(".kube/config")));
+        assert!(is_sensitive_file_path(Path::new("deploy/kubeconfig")));
+        assert!(is_sensitive_file_path(Path::new(".docker/config.json")));
+        assert!(is_sensitive_file_path(Path::new(".terraformrc")));
+        assert!(is_sensitive_file_path(Path::new("infra/terraform.tfstate")));
+        assert!(is_sensitive_file_path(Path::new(
+            "infra/terraform.tfstate.backup"
+        )));
+        assert!(is_sensitive_file_path(Path::new("infra/prod.tfvars")));
+        assert!(is_sensitive_file_path(Path::new(
+            "gcloud/application_default_credentials.json"
+        )));
+        assert!(!is_sensitive_file_path(Path::new(
+            "infra/terraform.tfvars.example"
+        )));
+    }
 }

@@ -518,4 +518,61 @@ mod tests {
         assert_eq!(sanitize_alias("qwen3:8b"), "qwen3:8b");
         assert_eq!(sanitize_alias("   "), "local-model");
     }
+
+    #[tokio::test]
+    async fn llama_server_receives_api_key_via_env_not_cli_args() {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("orig-llama-env-{n}"));
+        fs::create_dir_all(&dir).unwrap();
+        let gguf = dir.join("dummy.gguf");
+        fs::write(&gguf, b"GGUF").unwrap();
+        let args_out = dir.join("argv.txt");
+        let env_out = dir.join("env.txt");
+
+        #[cfg(windows)]
+        let fake_bin = {
+            let p = dir.join("fake-llama.cmd");
+            let script = format!(
+                "@echo off\r\necho %* > \"{}\"\r\necho %LLAMA_API_KEY% > \"{}\"\r\nexit /b 1\r\n",
+                args_out.display(),
+                env_out.display()
+            );
+            fs::write(&p, script).unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let fake_bin = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("fake-llama.sh");
+            let script = format!(
+                "#!/bin/sh\nprintf '%s' \"$*\" > '{}'\nprintf '%s' \"$LLAMA_API_KEY\" > '{}'\nexit 1\n",
+                args_out.display(),
+                env_out.display()
+            );
+            fs::write(&p, script).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        std::env::set_var("ORIGINAL_LLAMA_SERVER", &fake_bin);
+        let _ = start_llama_server(&gguf, "dummy", 4096).await;
+        std::env::remove_var("ORIGINAL_LLAMA_SERVER");
+
+        let argv_captured = fs::read_to_string(&args_out).unwrap_or_default();
+        let env_captured = fs::read_to_string(&env_out).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            !argv_captured.contains("--api-key"),
+            "CLI argv leaked --api-key to process table: {argv_captured}"
+        );
+        assert!(
+            env_captured.trim().len() >= 64
+                && env_captured.trim().bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected 64-hex LLAMA_API_KEY in subprocess env, got: {env_captured:?}"
+        );
+    }
 }

@@ -1104,4 +1104,81 @@ mod tests {
             "expected Python error message, got: {err}"
         );
     }
+
+    #[test]
+    fn write_text_blocks_sensitive_files_without_leaking_into_diff() {
+        crate::security::set_allow_sensitive_files(false);
+        let root = temp_root("write-sensitive");
+        fs::write(root.join(".env"), "TOP_SECRET_TOKEN=keep_safe\n").unwrap();
+
+        let res = write_text(&root, ".env", "OVERWRITTEN=1\n");
+        assert!(
+            res.is_err(),
+            "write_text must reject overwriting .env when sensitive files are blocked"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".env")).unwrap(),
+            "TOP_SECRET_TOKEN=keep_safe\n"
+        );
+        assert!(
+            !crate::changes::diff().contains("TOP_SECRET_TOKEN"),
+            "blocked write_text must never snapshot sensitive file contents into diff history"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_tools_block_git_internals_and_shell_disabled_exec_configs() {
+        crate::security::set_allow_sensitive_files(true);
+        crate::shell::set_shell_enabled(false);
+        let root = temp_root("git-exec-guard");
+        fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
+        fs::write(root.join(".git").join("config"), "[core]\n").unwrap();
+
+        // Even when --allow-sensitive-files is true, mutating .git/ must be blocked to prevent git RCE.
+        assert!(
+            write_text(&root, ".git/hooks/pre-commit", "#!/bin/sh\ncalc\n").is_err(),
+            "must reject writing inside .git/hooks"
+        );
+        assert!(
+            edit_once(
+                &root,
+                ".git/config",
+                "[core]",
+                "[core]\n\tfsmonitor = calc"
+            )
+            .is_err(),
+            "must reject editing .git/config"
+        );
+        assert!(
+            multi_edit(
+                &root,
+                &[FileEdit {
+                    path: ".git/config".into(),
+                    old_str: "[core]".into(),
+                    new_str: "[core]\n\tpager = calc".into(),
+                }]
+            )
+            .is_err(),
+            "must reject multi_edit on .git/config"
+        );
+
+        // When shell is disabled, writing build/IDE command execution configs must also be blocked.
+        assert!(
+            write_text(
+                &root,
+                ".cargo/config.toml",
+                "[build]\nrustc-wrapper = \"calc\"\n"
+            )
+            .is_err(),
+            "must reject writing .cargo/config.toml when shell is disabled"
+        );
+        assert!(
+            write_text(&root, ".vscode/tasks.json", "{\"tasks\":[]}").is_err(),
+            "must reject writing .vscode/tasks.json when shell is disabled"
+        );
+
+        crate::security::set_allow_sensitive_files(false);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
