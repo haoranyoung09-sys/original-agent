@@ -10,7 +10,15 @@ pub enum SlashAction {
     Usage,
     Login,
     Privacy,
+    PrivacyPurge,
+    Diff,
+    Undo {
+        all: bool,
+    },
     Thinking {
+        state: Option<bool>,
+    },
+    Tools {
         state: Option<bool>,
     },
     Shell {
@@ -37,6 +45,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/model",
     "/settings",
     "/thinking",
+    "/tools",
     "/shell",
     "/theme",
     "/resume",
@@ -80,8 +89,27 @@ pub fn parse_slash(line: &str) -> SlashAction {
         "/usage" => SlashAction::Usage,
         "/status" => SlashAction::Status,
         "/login" => SlashAction::Login,
-        "/privacy" => SlashAction::Privacy,
+        "/diff" => SlashAction::Diff,
+        "/undo" => {
+            if rest.is_empty() {
+                SlashAction::Undo { all: false }
+            } else if rest == "all" {
+                SlashAction::Undo { all: true }
+            } else {
+                SlashAction::Unknown(line.to_string())
+            }
+        }
+        "/privacy" => {
+            if matches!(rest.to_ascii_lowercase().as_str(), "purge" | "clear") {
+                SlashAction::PrivacyPurge
+            } else {
+                SlashAction::Privacy
+            }
+        }
         "/thinking" => SlashAction::Thinking {
+            state: parse_toggle_arg(rest),
+        },
+        "/tools" => SlashAction::Tools {
             state: parse_toggle_arg(rest),
         },
         "/shell" => SlashAction::Shell {
@@ -182,5 +210,34 @@ mod tests {
     #[test]
     fn parses_privacy_command() {
         assert_eq!(parse_slash("/privacy"), SlashAction::Privacy);
+        assert_ne!(
+            parse_slash("/privacy purge"),
+            SlashAction::Privacy,
+            "/privacy purge must dispatch a distinct purge action"
+        );
+    }
+
+    #[test]
+    fn parses_diff_and_undo_commands() {
+        assert_eq!(parse_slash("/diff"), SlashAction::Diff);
+        assert_eq!(parse_slash("/undo"), SlashAction::Undo { all: false });
+        assert_eq!(parse_slash("/undo all"), SlashAction::Undo { all: true });
+        assert!(matches!(
+            parse_slash("/undo unexpected"),
+            SlashAction::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn parses_tools_toggle_command() {
+        assert_eq!(parse_slash("/tools"), SlashAction::Tools { state: None });
+        assert_eq!(
+            parse_slash("/tools on"),
+            SlashAction::Tools { state: Some(true) }
+        );
+        assert_eq!(
+            parse_slash("/tools off"),
+            SlashAction::Tools { state: Some(false) }
+        );
     }
 }

@@ -6,156 +6,164 @@ use serde_json::Value;
 
 use crate::fsops::{
     edit_once, glob_files, grep_workspace, multi_edit, project_overview, read_text,
-    suggest_verify_command, write_text, FileEdit, ReadRange,
+    suggest_verify_command, truncate_chars, write_text, FileEdit, ReadRange,
 };
 use crate::shell::{execute_shell, shell_enabled};
 
-pub fn openai_tool_defs() -> Value {
-    serde_json::json!([
-        {
-            "type": "function",
-            "function": {
-                "name": "read",
-                "description": "Read a text file from the workspace (1-based offset/limit). Prefer before editing.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Path relative to workspace root" },
-                        "offset": { "type": "integer", "description": "1-based start line" },
-                        "limit": { "type": "integer", "description": "Max lines to return" }
-                    },
-                    "required": ["path"]
-                }
-            }
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub parameters: Value,
+}
+
+pub fn tool_specs() -> Vec<ToolSpec> {
+    let shell_desc = if cfg!(windows) {
+        "Run a shell command in the workspace via PowerShell (-Command). Requires --allow-shell."
+    } else {
+        "Run a shell command in the workspace via /bin/sh -c. Requires --allow-shell."
+    };
+    vec![
+        ToolSpec {
+            name: "project_overview",
+            description: "Summarize project type, shallow tree, and README snippet for orientation.",
+            parameters: serde_json::json!({ "type": "object", "properties": {} }),
         },
-        {
-            "type": "function",
-            "function": {
-                "name": "write",
-                "description": "Create or overwrite a text file in the workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "content": { "type": "string", "description": "Full file contents" }
-                    },
-                    "required": ["path", "content"]
-                }
-            }
+        ToolSpec {
+            name: "glob",
+            description: "List workspace files matching a glob (* ? **/). No shell required.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Glob relative to workspace, e.g. src/**/*.rs" }
+                },
+                "required": ["pattern"]
+            }),
         },
-        {
-            "type": "function",
-            "function": {
-                "name": "edit",
-                "description": "Replace one unique exact string in a file (str_replace).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "old_str": { "type": "string" },
-                        "new_str": { "type": "string" }
-                    },
-                    "required": ["path", "old_str", "new_str"]
-                }
-            }
+        ToolSpec {
+            name: "grep",
+            description: "Search workspace file contents (literal). Optional glob filter. No shell.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Literal substring to find" },
+                    "glob": { "type": "string", "description": "Optional file glob filter" }
+                },
+                "required": ["query"]
+            }),
         },
-        {
-            "type": "function",
-            "function": {
-                "name": "multi_edit",
-                "description": "Apply multiple unique str_replace edits across one or more files in one batch. Validates all edits before writing.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "edits": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "path": { "type": "string" },
-                                    "old_str": { "type": "string" },
-                                    "new_str": { "type": "string" }
-                                },
-                                "required": ["path", "old_str", "new_str"]
-                            }
+        ToolSpec {
+            name: "read",
+            description: "Read a text file from the workspace (1-based offset/limit). Prefer before editing.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path relative to workspace root" },
+                    "offset": { "type": "integer", "description": "1-based start line (optional)" },
+                    "limit": { "type": "integer", "description": "Max lines to return (optional)" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolSpec {
+            name: "write",
+            description: "Create or overwrite a text file in the workspace.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path relative to workspace root" },
+                    "content": { "type": "string", "description": "Full file contents to write" }
+                },
+                "required": ["path", "content"]
+            }),
+        },
+        ToolSpec {
+            name: "edit",
+            description: "Replace a unique exact string in a workspace file (str_replace).",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path relative to workspace root" },
+                    "old_str": { "type": "string", "description": "Exact text to find (must be unique)" },
+                    "new_str": { "type": "string", "description": "Replacement text" }
+                },
+                "required": ["path", "old_str", "new_str"]
+            }),
+        },
+        ToolSpec {
+            name: "multi_edit",
+            description: "Apply multiple unique str_replace edits across one or more workspace files in one batch. Validates all edits before writing.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "edits": {
+                        "type": "array",
+                        "description": "Ordered unique str_replace edits; all validated before any write",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "old_str": { "type": "string" },
+                                "new_str": { "type": "string" }
+                            },
+                            "required": ["path", "old_str", "new_str"]
                         }
-                    },
-                    "required": ["edits"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "glob",
-                "description": "List workspace files matching a glob (supports * ? **/). No shell.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "pattern": { "type": "string", "description": "e.g. src/**/*.rs" }
-                    },
-                    "required": ["pattern"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "grep",
-                "description": "Search file contents in the workspace (literal substring). Optional glob filter. No shell.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string" },
-                        "glob": { "type": "string", "description": "Optional file glob filter" }
-                    },
-                    "required": ["query"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "project_overview",
-                "description": "Summarize project type, shallow tree, and README snippet for vibe coding orientation.",
-                "parameters": { "type": "object", "properties": {} }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "verify",
-                "description": "Run project tests/build feedback. Requires --allow-shell. Omit command to use an auto suggestion (cargo test / npm test / …).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "Optional override command" },
-                        "timeout_secs": { "type": "integer" }
                     }
-                }
-            }
+                },
+                "required": ["edits"]
+            }),
         },
-        {
-            "type": "function",
-            "function": {
-                "name": "bash",
-                "description": "Run a shell command in the workspace. Disabled unless original --allow-shell.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string" },
-                        "timeout_secs": { "type": "integer" }
-                    },
-                    "required": ["command"]
+        ToolSpec {
+            name: "verify",
+            description: "Run build/test feedback after edits. Requires --allow-shell; without it returns a suggested command.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Optional override; default auto-detects cargo/npm/pytest/go" },
+                    "timeout_secs": { "type": "integer", "description": "Timeout seconds (default 180, max 600)" }
                 }
-            }
-        }
-    ])
+            }),
+        },
+        ToolSpec {
+            name: "bash",
+            description: shell_desc,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command to execute" },
+                    "timeout_secs": { "type": "integer", "description": "Timeout seconds (default 60, max 600)" }
+                },
+                "required": ["command"]
+            }),
+        },
+    ]
+}
+
+pub fn openai_tool_defs() -> Value {
+    Value::Array(
+        tool_specs()
+            .into_iter()
+            .map(|spec| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": spec.parameters,
+                    }
+                })
+            })
+            .collect(),
+    )
 }
 
 pub fn dispatch(name: &str, args: &Value, root: &Path) -> String {
+    dispatch_with_status(name, args, root).0
+}
+
+pub fn dispatch_with_status(name: &str, args: &Value, root: &Path) -> (String, bool) {
     if !args.is_object() {
-        return "invalid tool input: expected an object".into();
+        return ("invalid tool input: expected an object".into(), false);
     }
     let required: &[&str] = match name {
         "read" => &["path"],
@@ -168,7 +176,10 @@ pub fn dispatch(name: &str, args: &Value, root: &Path) -> String {
     };
     for key in required {
         if args.get(*key).and_then(Value::as_str).is_none() {
-            return format!("invalid {name} input: {key} must be a string");
+            return (
+                format!("invalid {name} input: {key} must be a string"),
+                false,
+            );
         }
     }
     if name == "read" {
@@ -179,12 +190,15 @@ pub fn dispatch(name: &str, args: &Value, root: &Path) -> String {
                     .and_then(|n| usize::try_from(n).ok())
                     .is_none()
                 {
-                    return format!("invalid read input: {key} must be a nonnegative integer");
+                    return (
+                        format!("invalid read input: {key} must be a nonnegative integer"),
+                        false,
+                    );
                 }
             }
         }
     }
-    match name {
+    let (raw_out, ok) = match name {
         "read" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let offset = args
@@ -196,16 +210,16 @@ pub fn dispatch(name: &str, args: &Value, root: &Path) -> String {
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
             match read_text(root, path, ReadRange { offset, limit }) {
-                Ok(s) => s,
-                Err(e) => e.to_string(),
+                Ok(s) => (s, true),
+                Err(e) => (e.to_string(), false),
             }
         }
         "write" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             match write_text(root, path, content) {
-                Ok(s) => s,
-                Err(e) => e.to_string(),
+                Ok(s) => (s, true),
+                Err(e) => (e.to_string(), false),
             }
         }
         "edit" => {
@@ -213,19 +227,25 @@ pub fn dispatch(name: &str, args: &Value, root: &Path) -> String {
             let old = args.get("old_str").and_then(|v| v.as_str()).unwrap_or("");
             let new = args.get("new_str").and_then(|v| v.as_str()).unwrap_or("");
             match edit_once(root, path, old, new) {
-                Ok(s) => s,
-                Err(e) => e.to_string(),
+                Ok(s) => (s, true),
+                Err(e) => (e.to_string(), false),
             }
         }
         "multi_edit" => {
             let Some(arr) = args.get("edits").and_then(|v| v.as_array()) else {
-                return "invalid multi_edit input: edits array required".into();
+                return (
+                    "invalid multi_edit input: edits array required".into(),
+                    false,
+                );
             };
             let mut edits = Vec::new();
             for (i, item) in arr.iter().enumerate() {
                 for key in ["path", "old_str", "new_str"] {
                     if item.get(key).and_then(Value::as_str).is_none() {
-                        return format!("invalid multi_edit edits[{i}]: {key} must be a string");
+                        return (
+                            format!("invalid multi_edit edits[{i}]: {key} must be a string"),
+                            false,
+                        );
                     }
                 }
                 let path = item
@@ -244,7 +264,10 @@ pub fn dispatch(name: &str, args: &Value, root: &Path) -> String {
                     .unwrap_or("")
                     .to_string();
                 if path.is_empty() {
-                    return format!("invalid multi_edit edits[{i}]: path required");
+                    return (
+                        format!("invalid multi_edit edits[{i}]: path required"),
+                        false,
+                    );
                 }
                 edits.push(FileEdit {
                     path,
@@ -253,28 +276,28 @@ pub fn dispatch(name: &str, args: &Value, root: &Path) -> String {
                 });
             }
             match multi_edit(root, &edits) {
-                Ok(s) => s,
-                Err(e) => e.to_string(),
+                Ok(s) => (s, true),
+                Err(e) => (e.to_string(), false),
             }
         }
         "glob" => {
             let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
             match glob_files(root, pattern) {
-                Ok(s) => s,
-                Err(e) => e.to_string(),
+                Ok(s) => (s, true),
+                Err(e) => (e.to_string(), false),
             }
         }
         "grep" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let glob = args.get("glob").and_then(|v| v.as_str());
             match grep_workspace(root, query, glob) {
-                Ok(s) => s,
-                Err(e) => e.to_string(),
+                Ok(s) => (s, true),
+                Err(e) => (e.to_string(), false),
             }
         }
         "project_overview" => match project_overview(root) {
-            Ok(s) => s,
-            Err(e) => e.to_string(),
+            Ok(s) => (s, true),
+            Err(e) => (e.to_string(), false),
         },
         "verify" => {
             let command = args.get("command").and_then(|v| v.as_str());
@@ -283,7 +306,9 @@ pub fn dispatch(name: &str, args: &Value, root: &Path) -> String {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(180)
                 .clamp(1, 600);
-            run_verify(root, command, timeout)
+            let body = run_verify(root, command, timeout);
+            let ok = body.lines().any(|line| line == "exit_code: 0");
+            (body, ok)
         }
         "bash" => {
             let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -293,12 +318,15 @@ pub fn dispatch(name: &str, args: &Value, root: &Path) -> String {
                 .unwrap_or(60)
                 .clamp(1, 600);
             if command.trim().is_empty() {
-                return "command must not be empty".into();
+                return ("command must not be empty".into(), false);
             }
-            format_shell_result(execute_shell(command, &root.to_path_buf(), timeout))
+            let result = execute_shell(command, &root.to_path_buf(), timeout);
+            let ok = result.0 == 0;
+            (format_shell_result(result), ok)
         }
-        other => format!("unknown tool: {other}"),
-    }
+        other => (format!("unknown tool: {other}"), false),
+    };
+    (crate::security::redact_outbound_tool_output(&raw_out), ok)
 }
 
 pub fn run_verify(root: &Path, command: Option<&str>, timeout_secs: u64) -> String {
@@ -341,15 +369,6 @@ fn format_shell_result(result: (i32, String, String)) -> String {
         body.push('\n');
     }
     body
-}
-
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let t: String = s.chars().take(max).collect();
-        format!("{t}\n…(truncated)")
-    }
 }
 
 #[cfg(test)]
@@ -430,6 +449,47 @@ mod tests {
             assert!(names.contains(&need), "missing {need}");
         }
     }
+
+    #[tokio::test]
+    async fn openai_and_anthropic_tool_schemas_are_unified() {
+        use claudius::Agent as _;
+        let agent = crate::agent::OriginalAgent::new(
+            std::env::temp_dir(),
+            "claude-sonnet-4".into(),
+            crate::session::EffortLevel::Medium,
+            1024,
+        )
+        .unwrap();
+        let anthropic_tools = agent.tools().await;
+        let openai_defs = openai_tool_defs();
+        let openai_arr = openai_defs.as_array().unwrap();
+        assert_eq!(anthropic_tools.len(), openai_arr.len());
+
+        for oai in openai_arr {
+            let name = oai.pointer("/function/name").unwrap().as_str().unwrap();
+            let oai_schema = oai.pointer("/function/parameters").unwrap();
+            let oai_desc = oai
+                .pointer("/function/description")
+                .unwrap()
+                .as_str()
+                .unwrap();
+
+            let anth = anthropic_tools
+                .iter()
+                .find(|t| t.name() == name)
+                .unwrap_or_else(|| panic!("Anthropic missing tool {name}"));
+            let anth_val = serde_json::to_value(anth.to_param()).unwrap();
+            assert_eq!(
+                &anth_val["input_schema"], oai_schema,
+                "input schema diverged between Anthropic and OpenAI for tool `{name}`"
+            );
+            assert_eq!(
+                anth_val["description"].as_str().unwrap(),
+                oai_desc,
+                "description diverged between Anthropic and OpenAI for tool `{name}`"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -469,5 +529,40 @@ mod argument_safety_tests {
         .contains("wrote"));
         assert_eq!(std::fs::read_to_string(root.join("test.txt")).unwrap(), "");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn outbound_tool_results_redact_embedded_secrets_by_default() {
+        crate::security::set_allow_sensitive_files(false);
+        let root = std::env::temp_dir().join(format!(
+            "original-outbound-redact-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("app.yaml"),
+            "github_token: ghp_1234567890abcdefghijklmnop\ndb: postgres://admin:s3cr3tPass@db.local/app\n",
+        )
+        .unwrap();
+
+        let read_out = dispatch("read", &serde_json::json!({"path": "app.yaml"}), &root);
+        assert!(
+            !read_out.contains("ghp_1234567890abcdefghijklmnop")
+                && !read_out.contains("s3cr3tPass")
+                && read_out.contains("[REDACTED]"),
+            "read tool leaked secret to cloud LLM payload: {read_out}"
+        );
+
+        let grep_out = dispatch("grep", &serde_json::json!({"query": "github_token"}), &root);
+        assert!(
+            !grep_out.contains("ghp_1234567890abcdefghijklmnop") && grep_out.contains("[REDACTED]"),
+            "grep tool leaked secret to cloud LLM payload: {grep_out}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
