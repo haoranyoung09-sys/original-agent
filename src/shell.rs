@@ -6,8 +6,34 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 static TIMEOUT_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(600);
+static CANCEL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn set_timeout_limit(seconds: u64) {
     TIMEOUT_LIMIT.store(seconds.clamp(1, 600), Ordering::Relaxed);
+}
+
+pub fn cancel_epoch() -> u64 {
+    CANCEL_EPOCH.load(Ordering::Acquire)
+}
+
+/// Signal all active tool subprocesses (`bash`, `verify`, `tesseract`, `office.py`) to terminate immediately.
+pub fn cancel_active_subprocesses() {
+    CANCEL_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(crate) fn terminate_child_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .output();
+    }
+    #[cfg(unix)]
+    {
+        let _ = crate::security::kill_process_group(child.id());
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 static SHELL_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -173,8 +199,17 @@ fn execute_inner(command: &str, cwd: &std::path::Path, timeout_secs: u64) -> (i3
     }
     let out = drain(child.stdout.take().unwrap());
     let err = drain(child.stderr.take().unwrap());
+    let start_epoch = cancel_epoch();
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 600));
     loop {
+        if cancel_epoch() != start_epoch {
+            terminate_child_tree(&mut child);
+            return (
+                130,
+                String::new(),
+                "Shell command interrupted by user (Ctrl+C)".into(),
+            );
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 let drain_deadline = std::time::Instant::now() + Duration::from_millis(500);
@@ -199,18 +234,7 @@ fn execute_inner(command: &str, cwd: &std::path::Path, timeout_secs: u64) -> (i3
                 std::thread::sleep(Duration::from_millis(20))
             }
             _ => {
-                #[cfg(windows)]
-                {
-                    let _ = Command::new("taskkill")
-                        .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                        .output();
-                }
-                #[cfg(unix)]
-                {
-                    let _ = crate::security::kill_process_group(child.id());
-                }
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child_tree(&mut child);
                 return (
                     124,
                     String::new(),
@@ -272,6 +296,28 @@ mod tests {
         assert!(
             !stdout.contains("LEAK_TEST_SECRET"),
             "subprocess inherited secret env var: {stdout}"
+        );
+    }
+
+    #[test]
+    fn cancel_active_subprocesses_terminates_running_command_promptly() {
+        let cwd = std::env::temp_dir();
+        #[cfg(windows)]
+        let slow_cmd = "Start-Sleep -Seconds 30";
+        #[cfg(not(windows))]
+        let slow_cmd = "sleep 30";
+
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || execute_inner(slow_cmd, &cwd, 30));
+        std::thread::sleep(Duration::from_millis(120));
+        cancel_active_subprocesses();
+        let (code, _, stderr) = handle.join().unwrap();
+        assert_eq!(code, 130);
+        assert!(stderr.contains("interrupted"));
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "cancelled subprocess took too long to terminate: {:?}",
+            started.elapsed()
         );
     }
 }

@@ -125,6 +125,51 @@ fn default_context_window() -> u32 {
     DEFAULT_CONTEXT_WINDOW
 }
 
+fn validate_ipv4_endpoint(ip: std::net::Ipv4Addr) -> Result<()> {
+    let octets = ip.octets();
+    let is_alibaba_imds = octets == [100, 100, 100, 200];
+    anyhow::ensure!(
+        !ip.is_unspecified()
+            && !ip.is_broadcast()
+            && !ip.is_multicast()
+            && !ip.is_link_local()
+            && !is_alibaba_imds,
+        "Endpoint IP {ip} is forbidden (unspecified, link-local, or cloud metadata address)"
+    );
+    Ok(())
+}
+
+fn validate_endpoint_host(url: &reqwest::Url) -> Result<()> {
+    let Some(host) = url.host_str() else {
+        anyhow::bail!("URL must include a valid host");
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(addr) = bare.parse::<std::net::IpAddr>() {
+        match addr {
+            std::net::IpAddr::V4(v4) => validate_ipv4_endpoint(v4)?,
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    validate_ipv4_endpoint(mapped)?;
+                }
+                let segs = v6.segments();
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+                anyhow::ensure!(
+                    !v6.is_unspecified()
+                        && !v6.is_multicast()
+                        && !is_link_local
+                        && !is_aws_imds_v6,
+                    "Endpoint IPv6 {v6} is forbidden (unspecified, link-local, or cloud metadata address)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -230,6 +275,7 @@ impl Config {
                     && url.fragment().is_none(),
                 "URL must not contain credentials, query, or fragment"
             );
+            validate_endpoint_host(&url)?;
         }
         Ok(())
     }
@@ -306,11 +352,12 @@ impl Config {
     pub fn estimate_cost_usd(&self, stats: &crate::session::UsageStats) -> Option<f64> {
         let in_p = self.pricing.input_per_mtok?;
         let out_p = self.pricing.output_per_mtok?;
-        let mut cost = (stats.input_tokens as f64 / 1_000_000.0) * in_p
-            + (stats.output_tokens as f64 / 1_000_000.0) * out_p;
-        if let Some(cr) = self.pricing.cache_read_per_mtok {
-            cost += (stats.cache_read_tokens as f64 / 1_000_000.0) * cr;
-        }
+        let cr_p = self.pricing.cache_read_per_mtok.unwrap_or(in_p);
+        let cc_p = in_p * 1.25;
+        let cost = (stats.input_tokens as f64 / 1_000_000.0) * in_p
+            + (stats.output_tokens as f64 / 1_000_000.0) * out_p
+            + (stats.cache_read_tokens as f64 / 1_000_000.0) * cr_p
+            + (stats.cache_creation_tokens as f64 / 1_000_000.0) * cc_p;
         Some(cost)
     }
 }
@@ -485,5 +532,31 @@ mod tests {
         assert_eq!(empty.base_url, "");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn estimate_cost_includes_cache_creation_and_discounted_cache_reads() {
+        let cfg = Config {
+            pricing: Pricing {
+                input_per_mtok: Some(3.0),
+                output_per_mtok: Some(15.0),
+                cache_read_per_mtok: Some(0.30),
+            },
+            ..Config::default()
+        };
+        let stats = crate::session::UsageStats {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_read_tokens: 1_000_000,
+            cache_creation_tokens: 1_000_000,
+            last_context_tokens: 3_000_000,
+            turns: 1,
+        };
+        // 3.0 (uncached in) + 15.0 (out) + 0.30 (cache read) + 3.75 (1.25x cache creation) = 22.05
+        let cost = cfg.estimate_cost_usd(&stats).unwrap();
+        assert!(
+            (cost - 22.05).abs() < 1e-6,
+            "expected $22.05 including cache_creation_tokens, got {cost}"
+        );
     }
 }

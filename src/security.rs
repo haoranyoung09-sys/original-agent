@@ -16,6 +16,7 @@ pub const SENSITIVE_ENV_VARS: &[&str] = &[
     "OPENAI_API_KEY",
     "DEEPSEEK_API_KEY",
     "CLAUDIUS_API_KEY",
+    "LLAMA_API_KEY",
     "ORIGINAL_AGENT_HOST",
     "ORIGINAL_AGENT_HOST_TOKEN",
     "CLAUDIUS_DEBUG_STREAM",
@@ -30,6 +31,7 @@ pub const API_KEY_ENV_VARS: &[&str] = &[
 ];
 
 static ALLOW_SENSITIVE_FILES: AtomicBool = AtomicBool::new(false);
+static NO_RECORD_MODE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_allow_sensitive_files(allow: bool) {
     ALLOW_SENSITIVE_FILES.store(allow, Ordering::Relaxed);
@@ -37,6 +39,14 @@ pub fn set_allow_sensitive_files(allow: bool) {
 
 pub fn allow_sensitive_files() -> bool {
     ALLOW_SENSITIVE_FILES.load(Ordering::Relaxed)
+}
+
+pub fn set_no_record(no_record: bool) {
+    NO_RECORD_MODE.store(no_record, Ordering::Relaxed);
+}
+
+pub fn no_record() -> bool {
+    NO_RECORD_MODE.load(Ordering::Relaxed)
 }
 
 extern "C" {
@@ -64,13 +74,6 @@ extern "C" {
     fn orig_restrict_path_owner_only(wide_path: *const u16, is_dir: i32) -> i32;
     #[allow(dead_code)]
     fn orig_kill_process_group(pid: i32) -> i32;
-    fn orig_is_binary_bytes(buf: *const u8, len: usize) -> i32;
-    fn orig_memmem_fast(
-        haystack: *const u8,
-        hay_len: usize,
-        needle: *const u8,
-        needle_len: usize,
-    ) -> usize;
 }
 
 /// Apply OS-level process hardening (disable core dumps / ptrace memory leaks / WER crash popups).
@@ -288,26 +291,18 @@ pub fn kill_process_group(pid: u32) -> bool {
     unsafe { orig_kill_process_group(pid as i32) == 0 }
 }
 
-/// Fast C11 binary-data check (NUL byte scan over first 8 KiB).
+/// Fast SIMD binary-data check (NUL byte scan over first 8 KiB via pure-Rust `memchr`).
 pub fn is_binary_bytes(buf: &[u8]) -> bool {
-    unsafe { orig_is_binary_bytes(buf.as_ptr(), buf.len()) != 0 }
+    let check = buf.len().min(8192);
+    memchr::memchr(0, &buf[..check]).is_some()
 }
 
-/// Fast C11 literal byte-substring search (`memchr`-accelerated first+last anchor match).
+/// Fast SIMD literal byte-substring search via pure-Rust `memchr::memmem`.
 pub fn memmem_fast(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let pos = unsafe {
-        orig_memmem_fast(
-            haystack.as_ptr(),
-            haystack.len(),
-            needle.as_ptr(),
-            needle.len(),
-        )
-    };
-    if pos == usize::MAX {
-        None
-    } else {
-        Some(pos)
+    if needle.is_empty() {
+        return Some(0);
     }
+    memchr::memmem::find(haystack, needle)
 }
 
 /// Strip sensitive agent API keys and internal host tokens from subprocess environments.
@@ -350,6 +345,46 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Returns `true` if any path component is `.git` (case-insensitive).
+pub fn is_git_internal_path(path: &Path) -> bool {
+    path.components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .any(|s| s.eq_ignore_ascii_case(".git"))
+}
+
+/// Returns `true` if `path` configures build/IDE/shell hooks that can execute arbitrary commands.
+pub fn is_shell_gated_exec_config_path(path: &Path) -> bool {
+    let components: Vec<String> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_ascii_lowercase()))
+        .collect();
+    let Some(name) = components.last().map(String::as_str) else {
+        return false;
+    };
+    if matches!(
+        name,
+        ".gitattributes"
+            | ".bashrc"
+            | ".bash_profile"
+            | ".zshrc"
+            | ".zprofile"
+            | ".profile"
+            | "microsoft.powershell_profile.ps1"
+    ) {
+        return true;
+    }
+    if components.len() >= 2 {
+        let parent = components[components.len() - 2].as_str();
+        if parent == ".cargo" && matches!(name, "config" | "config.toml") {
+            return true;
+        }
+        if parent == ".vscode" && matches!(name, "tasks.json" | "launch.json" | "settings.json") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` if a path refers to a commonly sensitive secret/credential file.
 pub fn is_sensitive_file_path(path: &Path) -> bool {
     let components: Vec<String> = path
@@ -359,7 +394,7 @@ pub fn is_sensitive_file_path(path: &Path) -> bool {
     for comp in &components {
         if matches!(
             comp.as_str(),
-            ".ssh" | ".aws" | ".gnupg" | ".original-agent"
+            ".ssh" | ".aws" | ".gnupg" | ".original-agent" | ".git" | ".kube" | ".docker"
         ) {
             return true;
         }
@@ -373,7 +408,10 @@ pub fn is_sensitive_file_path(path: &Path) -> bool {
     if matches!(
         name.as_str(),
         ".env.example" | ".env.sample" | ".env.template" | ".env.dist" | ".env.schema"
-    ) {
+    ) || name.ends_with(".tfvars.example")
+        || name.ends_with(".tfvars.sample")
+        || name.ends_with(".tfvars.template")
+    {
         return false;
     }
 
@@ -395,6 +433,15 @@ pub fn is_sensitive_file_path(path: &Path) -> bool {
             | ".htpasswd"
             | ".git-credentials"
             | "credentials.json"
+            | "application_default_credentials.json"
+            | "kubeconfig"
+            | ".terraformrc"
+            | "terraform.rc"
+            | "terraform.tfstate"
+            | "terraform.tfstate.backup"
+            | ".vault-token"
+            | ".boto"
+            | ".s3cfg"
             | "secrets.json"
             | "secrets.yaml"
             | "secrets.yml"
@@ -411,7 +458,7 @@ pub fn is_sensitive_file_path(path: &Path) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         if matches!(
             ext.to_ascii_lowercase().as_str(),
-            "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx"
+            "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx" | "tfvars"
         ) {
             return true;
         }
@@ -556,6 +603,57 @@ fn redact_url_credentials(input: &str) -> String {
     out
 }
 
+fn is_jwt_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+}
+
+fn redact_jwt_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while let Some(rel) = input[idx..].find("eyJ") {
+        let start = idx + rel;
+        let boundary_ok = start == 0 || !is_token_char(bytes[start - 1]);
+        if !boundary_ok {
+            out.push_str(&input[idx..start + 3]);
+            idx = start + 3;
+            continue;
+        }
+        let mut p1 = start;
+        while p1 < bytes.len() && is_jwt_char(bytes[p1]) {
+            p1 += 1;
+        }
+        if p1 - start >= 10
+            && p1 < bytes.len()
+            && bytes[p1] == b'.'
+            && input[p1 + 1..].starts_with("eyJ")
+        {
+            let s2 = p1 + 1;
+            let mut p2 = s2;
+            while p2 < bytes.len() && is_jwt_char(bytes[p2]) {
+                p2 += 1;
+            }
+            if p2 - s2 >= 10 && p2 < bytes.len() && bytes[p2] == b'.' {
+                let s3 = p2 + 1;
+                let mut p3 = s3;
+                while p3 < bytes.len() && is_jwt_char(bytes[p3]) {
+                    p3 += 1;
+                }
+                if p3 - s3 >= 8 {
+                    out.push_str(&input[idx..start]);
+                    out.push_str("[REDACTED]");
+                    idx = p3;
+                    continue;
+                }
+            }
+        }
+        out.push_str(&input[idx..start + 3]);
+        idx = start + 3;
+    }
+    out.push_str(&input[idx..]);
+    out
+}
+
 /// Redact known secrets and common credential patterns IN-PLACE without corrupting JSON structure.
 pub fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
     let mut result = text.to_string();
@@ -580,11 +678,14 @@ pub fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
 
     result = redact_pem_blocks(&result);
     result = redact_url_credentials(&result);
+    result = redact_jwt_tokens(&result);
 
     // Common API key / token prefixes.
     for (prefix, min_tail) in [
         ("sk-ant-", 16),
         ("sk-proj-", 16),
+        ("sk_live_", 16),
+        ("rk_live_", 16),
         ("sk-", 16),
         ("ghp_", 20),
         ("gho_", 20),
@@ -592,6 +693,11 @@ pub fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
         ("ghs_", 20),
         ("ghr_", 20),
         ("github_pat_", 20),
+        ("glpat-", 16),
+        ("hf_", 20),
+        ("npm_", 20),
+        ("pypi-", 20),
+        ("SG.", 20),
         ("AKIA", 16),
         ("AIza", 30),
         ("xoxb-", 16),
@@ -604,11 +710,27 @@ pub fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
     }
 
     // Header / scheme tokens redacted in-place so JSON payloads remain intact.
-    for marker in ["authorization:", "x-api-key:", "bearer ", "basic "] {
+    for marker in [
+        "authorization:",
+        "x-api-key:",
+        "x-goog-api-key:",
+        "api-key:",
+        "bearer ",
+        "basic ",
+    ] {
         result = redact_case_insensitive_header_value(&result, marker);
     }
 
     result
+}
+
+/// Scrub accidental credentials from tool outputs before sending them to cloud LLM APIs,
+/// unless `--allow-sensitive-files` was explicitly passed.
+pub fn redact_outbound_tool_output(text: &str) -> String {
+    if allow_sensitive_files() {
+        return text.to_string();
+    }
+    redact_secrets(text, &all_env_api_keys())
 }
 
 /// Returns `true` if `text` contains any known env key or recognizable credential pattern.
@@ -826,5 +948,43 @@ mod tests {
         assert!(!is_sensitive_file_path(Path::new(
             "infra/terraform.tfvars.example"
         )));
+    }
+
+    #[test]
+    fn redacts_jwt_gitlab_hf_npm_pypi_and_stripe_tokens() {
+        let jwt = [
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        ]
+        .join(".");
+        // Construct fake test tokens at runtime to avoid triggering secret scanners on literals.
+        let gitlab = format!("{}{}", "glpat-", "abcdefghij1234567890");
+        let hf = format!("{}{}", "hf_", "abcdefghijklmnopqrstuvwxyz1234");
+        let npm = format!("{}{}", "npm_", "abcdefghijklmnopqrstuvwxyz1234");
+        let pypi = format!("{}{}", "pypi-", "abcdefghijklmnopqrstuvwxyz1234");
+        let stripe = format!("{}{}", "sk_live_", "abcdefghijklmnopqrstuvwx");
+        let payload = serde_json::json!({
+            "jwt": jwt,
+            "gitlab": gitlab,
+            "hf": hf,
+            "npm": npm,
+            "pypi": pypi,
+            "stripe": stripe,
+            "goog": "X-Goog-Api-Key: secretGoogKey123456",
+            "benign": "eyJ_not_a_jwt and normal_identifier"
+        })
+        .to_string();
+
+        let out = redact_secrets(&payload, &[]);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["jwt"], "[REDACTED]");
+        assert_eq!(parsed["gitlab"], "[REDACTED]");
+        assert_eq!(parsed["hf"], "[REDACTED]");
+        assert_eq!(parsed["npm"], "[REDACTED]");
+        assert_eq!(parsed["pypi"], "[REDACTED]");
+        assert_eq!(parsed["stripe"], "[REDACTED]");
+        assert!(parsed["goog"].as_str().unwrap().contains("[REDACTED]"));
+        assert_eq!(parsed["benign"], "eyJ_not_a_jwt and normal_identifier");
     }
 }

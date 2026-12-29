@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use base64::Engine as _;
 
 use crate::workspace::resolve_in_workspace;
 
@@ -20,6 +21,25 @@ fn ensure_not_sensitive(root: &Path, resolved: &Path) -> Result<()> {
     {
         bail!(
             "为保护用户隐私与凭据安全，已阻止访问敏感文件: {}（如确需访问请使用 --allow-sensitive-files 启动）",
+            display_rel(root, resolved)
+        );
+    }
+    Ok(())
+}
+
+fn ensure_safe_mutation_target(root: &Path, resolved: &Path) -> Result<()> {
+    if crate::security::is_git_internal_path(resolved) {
+        bail!(
+            "出于安全考虑，文件工具禁止直接修改 .git 目录内部文件: {}",
+            display_rel(root, resolved)
+        );
+    }
+    ensure_not_sensitive(root, resolved)?;
+    if !crate::shell::raw_shell_enabled()
+        && crate::security::is_shell_gated_exec_config_path(resolved)
+    {
+        bail!(
+            "Shell 权限未开启时禁止修改可执行构建或编辑器钩子配置: {}（如确需修改请开启 --allow-shell 或 /shell on）",
             display_rel(root, resolved)
         );
     }
@@ -118,13 +138,17 @@ fn run_tesseract_ocr(path: &Path, timeout: std::time::Duration) -> Result<String
     });
 
     let start = Instant::now();
+    let start_epoch = crate::shell::cancel_epoch();
     let status = loop {
+        if crate::shell::cancel_epoch() != start_epoch {
+            crate::shell::terminate_child_tree(&mut child);
+            bail!("OCR interrupted by user (Ctrl+C)");
+        }
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::shell::terminate_child_tree(&mut child);
             bail!("OCR timeout: exceeded {timeout:?}");
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -195,13 +219,17 @@ fn run_office_worker(
         data
     });
     let start = Instant::now();
+    let start_epoch = crate::shell::cancel_epoch();
     let status = loop {
+        if crate::shell::cancel_epoch() != start_epoch {
+            crate::shell::terminate_child_tree(&mut child);
+            bail!("Office worker interrupted by user (Ctrl+C)");
+        }
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::shell::terminate_child_tree(&mut child);
             bail!("Office timeout: exceeded {timeout:?}");
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -235,6 +263,9 @@ fn run_office_worker(
             .context("Missing Office result")?;
         if content.is_none() {
             return Ok(value.as_bytes().to_vec());
+        }
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(value.trim()) {
+            return Ok(decoded);
         }
         anyhow::ensure!(
             value.len() % 2 == 0 && value.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -301,6 +332,7 @@ pub fn read_text(root: &Path, path: &str, range: ReadRange) -> Result<String> {
 
 pub fn write_text(root: &Path, path: &str, content: &str) -> Result<String> {
     let resolved = resolve_in_workspace(root, path)?;
+    ensure_safe_mutation_target(root, &resolved)?;
     if let Some(parent) = resolved.parent() {
         fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     }
@@ -323,7 +355,7 @@ pub fn edit_once(root: &Path, path: &str, old_str: &str, new_str: &str) -> Resul
         bail!("old_str must not be empty");
     }
     let resolved = resolve_in_workspace(root, path)?;
-    ensure_not_sensitive(root, &resolved)?;
+    ensure_safe_mutation_target(root, &resolved)?;
     let content = read_text_file_bounded(&resolved, "edit read")?;
     let matches = content.matches(old_str).count();
     if matches == 0 {
@@ -369,7 +401,7 @@ pub fn multi_edit(root: &Path, edits: &[FileEdit]) -> Result<String> {
             bail!("edits[{idx}].old_str must not be empty");
         }
         let resolved = resolve_in_workspace(root, &edit.path)?;
-        ensure_not_sensitive(root, &resolved)?;
+        ensure_safe_mutation_target(root, &resolved)?;
         if !by_path.contains_key(&resolved) {
             let content =
                 read_text_file_bounded(&resolved, &format!("multi_edit read (edits[{idx}])"))?;
@@ -766,12 +798,10 @@ fn display_rel(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let t: String = s.chars().take(max).collect();
-        format!("{t}\n…(truncated)")
+pub fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some((byte_idx, _)) => format!("{}\n…(truncated)", &s[..byte_idx]),
     }
 }
 
@@ -1141,13 +1171,7 @@ mod tests {
             "must reject writing inside .git/hooks"
         );
         assert!(
-            edit_once(
-                &root,
-                ".git/config",
-                "[core]",
-                "[core]\n\tfsmonitor = calc"
-            )
-            .is_err(),
+            edit_once(&root, ".git/config", "[core]", "[core]\n\tfsmonitor = calc").is_err(),
             "must reject editing .git/config"
         );
         assert!(
@@ -1180,5 +1204,17 @@ mod tests {
 
         crate::security::set_allow_sensitive_files(false);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn office_worker_decodes_base64_binary_payload() {
+        let bytes = run_office_worker(
+            Path::new("demo.docx"),
+            Some("hello"),
+            r#"import base64, json, sys; _ = sys.stdin.read(); print(json.dumps({"version":1,"result":base64.b64encode(b"PK\x03\x04office").decode("ascii")}))"#,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("base64 office binary payload should decode cleanly");
+        assert_eq!(bytes, b"PK\x03\x04office");
     }
 }

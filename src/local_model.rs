@@ -1,7 +1,6 @@
 //! Local GGUF model discovery (Ollama blobs + standalone files) and llama-server lifecycle.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -11,6 +10,15 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 pub const DEFAULT_LOCAL_CONTEXT_WINDOW: u32 = 32_768;
+
+pub fn effective_local_context_window(configured: u32) -> u32 {
+    if let Ok(raw) = std::env::var("ORIGINAL_LOCAL_CTX") {
+        if let Ok(parsed) = raw.trim().parse::<u32>() {
+            return parsed.clamp(2048, 262_144);
+        }
+    }
+    configured.clamp(2048, 262_144)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredModel {
@@ -30,9 +38,23 @@ pub struct LocalServerGuard {
 impl Drop for LocalServerGuard {
     fn drop(&mut self) {
         crate::security::secure_zero_string(&mut self.api_key);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_server_child(&mut self.child);
     }
+}
+
+fn terminate_server_child(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .output();
+    }
+    #[cfg(unix)]
+    {
+        let _ = crate::security::kill_process_group(child.id());
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub(crate) fn sanitize_alias(alias: &str) -> String {
@@ -283,10 +305,20 @@ fn log_file_path() -> Option<PathBuf> {
 }
 
 fn tail_log(path: &Path, max_lines: usize) -> String {
-    let Ok(file) = File::open(path) else {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_TAIL_BYTES: u64 = 32 * 1024;
+    let Ok(mut file) = File::open(path) else {
         return String::new();
     };
-    let lines: Vec<String> = BufReader::new(file).lines().map_while(Result::ok).collect();
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_TAIL_BYTES {
+            let _ = file.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64)));
+        }
+    }
+    let mut raw = Vec::new();
+    let _ = file.take(MAX_TAIL_BYTES).read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     lines[start..].join("\n")
 }
@@ -311,12 +343,16 @@ pub async fn start_llama_server(
     })?;
 
     let port = allocate_local_port()?;
-    let ctx = context_window.max(2048);
+    let ctx = effective_local_context_window(context_window);
     let safe_alias = sanitize_alias(alias);
     let ephemeral_key = crate::security::random_hex_token(32)?;
     let clean_gguf = crate::security::strip_verbatim_prefix(gguf_path);
 
-    let log_path = log_file_path();
+    let log_path = if crate::security::no_record() {
+        None
+    } else {
+        log_file_path()
+    };
     let (stdout_cfg, stderr_cfg) = match &log_path {
         Some(lp) => {
             if let Some(parent) = lp.parent() {
@@ -348,7 +384,13 @@ pub async fn start_llama_server(
 
     let mut cmd = Command::new(&server_bin);
     crate::security::scrub_subprocess_env(&mut cmd);
-    cmd.arg("-m")
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.env("LLAMA_API_KEY", &ephemeral_key)
+        .arg("-m")
         .arg(&clean_gguf)
         .args([
             "--host",
@@ -360,12 +402,16 @@ pub async fn start_llama_server(
             &ctx.to_string(),
             "--alias",
             &safe_alias,
-            "--api-key",
-            &ephemeral_key,
         ])
         .stdin(Stdio::null())
         .stdout(stdout_cfg)
         .stderr(stderr_cfg);
+    if let Ok(ngl) = std::env::var("ORIGINAL_LLAMA_NGL") {
+        let trimmed = ngl.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            cmd.args(["-ngl", trimmed]);
+        }
+    }
 
     let mut child = cmd
         .spawn()
@@ -411,8 +457,7 @@ pub async fn start_llama_server(
             }
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_server_child(&mut child);
             let tail = log_path
                 .as_deref()
                 .map(|p| tail_log(p, 12))
@@ -574,5 +619,15 @@ mod tests {
                 && env_captured.trim().bytes().all(|b| b.is_ascii_hexdigit()),
             "expected 64-hex LLAMA_API_KEY in subprocess env, got: {env_captured:?}"
         );
+    }
+
+    #[test]
+    fn local_context_window_respects_override_and_bounds() {
+        std::env::remove_var("ORIGINAL_LOCAL_CTX");
+        assert_eq!(effective_local_context_window(512), 2048);
+        assert_eq!(effective_local_context_window(16_384), 16_384);
+        std::env::set_var("ORIGINAL_LOCAL_CTX", "8192");
+        assert_eq!(effective_local_context_window(32_768), 8192);
+        std::env::remove_var("ORIGINAL_LOCAL_CTX");
     }
 }

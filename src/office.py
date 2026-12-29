@@ -1,4 +1,5 @@
 """Version 1 local Office worker."""
+import base64
 import contextlib
 import io
 import json
@@ -12,16 +13,18 @@ MAX_EXPANDED_BYTES = 128 * 1024 * 1024
 MAX_ZIP_ENTRIES = 4096
 
 
-def validate_zip_safety(path: Path):
-    if path.stat().st_size > MAX_COMPRESSED_BYTES:
+def load_validated_office_buffer(path: Path) -> io.BytesIO:
+    size = path.stat().st_size
+    if size > MAX_COMPRESSED_BYTES:
         raise ValueError("Compressed Office document exceeds 32 MiB")
-    with ZipFile(path) as archive:
+    raw = path.read_bytes()
+    buf = io.BytesIO(raw)
+    with ZipFile(buf) as archive:
         infos = archive.infolist()
         if len(infos) > MAX_ZIP_ENTRIES:
             raise ValueError("Office archive exceeds maximum entry count")
         if sum(item.file_size for item in infos) > MAX_EXPANDED_BYTES:
             raise ValueError("Expanded document exceeds 128 MiB")
-        # Stream-verify actual decompressed bytes to defend against spoofed ZIP headers.
         actual_total = 0
         for item in infos:
             with archive.open(item) as stream:
@@ -32,6 +35,8 @@ def validate_zip_safety(path: Path):
                     actual_total += len(chunk)
                     if actual_total > MAX_EXPANDED_BYTES:
                         raise ValueError("Actual decompressed document exceeds 128 MiB")
+    buf.seek(0)
+    return buf
 
 
 def convert(req):
@@ -39,13 +44,12 @@ def convert(req):
     if req["version"] != 1 or req["operation"] not in ("read", "write") or path.suffix.lower() not in (".docx", ".pptx"):
         raise ValueError("Unsupported Office request")
     writing = req["operation"] == "write"
-    if not writing:
-        validate_zip_safety(path)
+    source = None if writing else load_validated_office_buffer(path)
     lines = req["content"].splitlines() if writing else []
     if path.suffix.lower() == ".docx":
         from docx import Document
         from docx.table import Table
-        document = Document(None if writing else path)
+        document = Document(source)
         if writing:
             for line in lines:
                 if line.startswith("# "):
@@ -61,7 +65,7 @@ def convert(req):
                     print(block.text)
     else:
         from pptx import Presentation
-        document = Presentation(None if writing else path)
+        document = Presentation(source)
         if writing:
             slide = None
             for line in lines or [""]:
@@ -84,7 +88,7 @@ def convert(req):
     if writing:
         output = io.BytesIO()
         document.save(output)
-        return output.getvalue().hex()
+        return base64.b64encode(output.getvalue()).decode("ascii")
 
 
 def main():
